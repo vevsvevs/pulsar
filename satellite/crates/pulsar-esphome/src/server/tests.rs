@@ -895,8 +895,7 @@ async fn realtime_noise_owner_and_session() {
                 if kind == msg::LIST_SELECT {
                     assert_ne!(field(&body, 1).unwrap().str(), "realtime_wake_word");
                 }
-                if kind == msg::LIST_SERVICES
-                    && field(&body, 1).unwrap().str() == "realtime_bridge"
+                if kind == msg::LIST_SERVICES && field(&body, 1).unwrap().str() == "realtime_bridge"
                 {
                     found_bridge = true;
                 }
