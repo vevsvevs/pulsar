@@ -380,7 +380,8 @@ impl Controller {
                 self.exit = Some(ExitReason::ZigbeeRoleChanged);
             }
             SelectId::RealtimeWord => {
-                let option = super::realtime::effective_word(self.api.live_ready(), &option).to_owned();
+                let option =
+                    super::realtime::effective_word(self.api.live_ready(), &option).to_owned();
                 if self.st.realtime_word != option {
                     self.stop_realtime();
                     self.st.realtime_word = option;

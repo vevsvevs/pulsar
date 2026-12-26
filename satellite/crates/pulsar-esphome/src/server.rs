@@ -836,7 +836,9 @@ impl Server {
     }
 
     fn ready(&self) -> bool {
-        self.clients.iter().any(|c| c.hello && c.bridge_psk.is_none())
+        self.clients
+            .iter()
+            .any(|c| c.hello && c.bridge_psk.is_none())
     }
 
     fn voice_owner(&self) -> Option<&Client> {
@@ -917,8 +919,17 @@ impl Server {
     }
 
     fn on_accept(&mut self, stream: TcpStream, addr: SocketAddr) {
-        if self.clients.iter().filter(|c| !c.hello && c.bridge_psk.is_none()).count() >= MAX_PENDING
-            && let Some(oldest) = self.clients.iter().find(|c| !c.hello && c.bridge_psk.is_none()).map(|c| c.id)
+        if self
+            .clients
+            .iter()
+            .filter(|c| !c.hello && c.bridge_psk.is_none())
+            .count()
+            >= MAX_PENDING
+            && let Some(oldest) = self
+                .clients
+                .iter()
+                .find(|c| !c.hello && c.bridge_psk.is_none())
+                .map(|c| c.id)
         {
             self.close_client(oldest, m::superseded);
         }
@@ -931,7 +942,12 @@ impl Server {
         }
         self.bridge_dial = None;
         self.bridge_target = target;
-        if let Some(id) = self.clients.iter().find(|c| c.bridge_psk.is_some()).map(|c| c.id) {
+        if let Some(id) = self
+            .clients
+            .iter()
+            .find(|c| c.bridge_psk.is_some())
+            .map(|c| c.id)
+        {
             self.close_client(id, m::superseded);
         }
         self.dial_bridge();
@@ -987,7 +1003,11 @@ impl Server {
             ping_outstanding: false,
             last_time_req: now,
             log_level: 0,
-            proto: if bridge_psk.is_some() { Proto::Noise } else { Proto::Unknown },
+            proto: if bridge_psk.is_some() {
+                Proto::Noise
+            } else {
+                Proto::Unknown
+            },
             noise: Noise::ClientHello,
             bridge_psk,
         });
@@ -1070,7 +1090,10 @@ impl Server {
 
     fn make_room(&mut self) {
         let (victim, established) = eviction_victim(
-            self.clients.iter().filter(|c| c.bridge_psk.is_none()).map(Client::standing),
+            self.clients
+                .iter()
+                .filter(|c| c.bridge_psk.is_none())
+                .map(Client::standing),
         );
         if established >= MAX_CLIENTS
             && let Some(victim) = victim
@@ -1443,8 +1466,16 @@ impl Server {
             }
             let idle = now.saturating_duration_since(c.last_rx);
             let bridge = c.bridge_psk.is_some();
-            let drop_after = if bridge { Duration::from_secs(15) } else { IDLE_DROP };
-            let ping_after = if bridge { Duration::from_secs(5) } else { IDLE_PING };
+            let drop_after = if bridge {
+                Duration::from_secs(15)
+            } else {
+                IDLE_DROP
+            };
+            let ping_after = if bridge {
+                Duration::from_secs(5)
+            } else {
+                IDLE_PING
+            };
             if idle > drop_after {
                 s.close_client(id, m::keepalive_timeout);
                 return;
@@ -1456,9 +1487,10 @@ impl Server {
                 c.ping_outstanding = true;
                 s.send_msg(id, msg::PING_REQ, &Writer::new());
             }
-            if s.client(id)
-                .is_some_and(|c| c.bridge_psk.is_none() && now.saturating_duration_since(c.last_time_req) >= TIME_RESYNC)
-            {
+            if s.client(id).is_some_and(|c| {
+                c.bridge_psk.is_none()
+                    && now.saturating_duration_since(c.last_time_req) >= TIME_RESYNC
+            }) {
                 s.request_time(id);
             }
         });
@@ -1557,8 +1589,13 @@ impl Server {
         if c.bridge_psk.is_some()
             && !matches!(
                 msg_type,
-                msg::HELLO_REQ | msg::DISCONNECT_REQ | msg::DISCONNECT_RESP |
-                    msg::PING_REQ | msg::PING_RESP | LIVE_SUBSCRIBE | LIVE_REPLY
+                msg::HELLO_REQ
+                    | msg::DISCONNECT_REQ
+                    | msg::DISCONNECT_RESP
+                    | msg::PING_REQ
+                    | msg::PING_RESP
+                    | LIVE_SUBSCRIBE
+                    | LIVE_REPLY
             )
         {
             self.close_client(id, m::protocol_violation);

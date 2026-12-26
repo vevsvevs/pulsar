@@ -790,7 +790,10 @@ impl Server {
             out.push(action(
                 "realtime_bridge",
                 key::ACTION_REALTIME_BRIDGE,
-                &[("endpoint", SERVICE_ARG_STRING), ("key", SERVICE_ARG_STRING)],
+                &[
+                    ("endpoint", SERVICE_ARG_STRING),
+                    ("key", SERVICE_ARG_STRING),
+                ],
             ));
         }
         out.push((msg::LIST_DONE, Writer::new()));

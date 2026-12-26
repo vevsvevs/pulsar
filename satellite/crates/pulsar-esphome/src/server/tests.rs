@@ -874,7 +874,10 @@ async fn realtime_noise_owner_and_session() {
             let mut cfg = config(Some(path));
             cfg.realtime_words = vec!["Off".into(), "Яндекс".into()];
             let s = spawn(identity(), cfg, listener);
-            let h = ApiHandle { cmds: s.cmds, shared: s.shared };
+            let h = ApiHandle {
+                cmds: s.cmds,
+                shared: s.shared,
+            };
             let _rx = s.events;
             let key = crate::key::decode_psk(KEY_B64.as_bytes()).unwrap();
             let mut ha = Peer::noise(port, &key).await.unwrap();
@@ -890,14 +893,22 @@ async fn realtime_noise_owner_and_session() {
             let endpoint = listener.local_addr().unwrap().to_string();
             let mut provision = Writer::new();
             provision.fixed32(1, entities::key::ACTION_REALTIME_BRIDGE, true);
-            for arg in [endpoint.as_str(), "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="] {
+            for arg in [
+                endpoint.as_str(),
+                "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+            ] {
                 let mut value = Writer::new();
                 value.str(4, arg, true);
                 provision.msg(2, &value);
             }
             ha.send(msg::EXECUTE_SERVICE_REQ, &provision).await;
-            let (socket, _) = timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
-            let mut app = Peer::noise_with(Peer::with(socket), &[7; 32]).await.unwrap();
+            let (socket, _) = timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut app = Peer::noise_with(Peer::with(socket), &[7; 32])
+                .await
+                .unwrap();
             let mut hello = Writer::new();
             hello.str(1, "Companion", false);
             hello.u32(2, 1, false);

@@ -168,9 +168,9 @@ impl Server {
             }
             super::LIVE_SUBSCRIBE => {
                 if self.live.peer.is_none()
-                    && self
-                        .client(id)
-                        .is_some_and(|c| c.hello && c.bridge_psk.is_some() && c.proto == super::Proto::Noise)
+                    && self.client(id).is_some_and(|c| {
+                        c.hello && c.bridge_psk.is_some() && c.proto == super::Proto::Noise
+                    })
                 {
                     self.live.peer = Some(id);
                 }
@@ -504,21 +504,30 @@ impl Server {
         if k == key::ACTION_REALTIME_BRIDGE {
             // Адрес и отдельный секрет передаёт HA по уже аутентифицированному каналу.
             if self.cfg.realtime_words.len() <= 1
-                || n_args != 2 || !bt_valid || r.error()
-                || !self.key.has_key || self.key.reject_all
+                || n_args != 2
+                || !bt_valid
+                || r.error()
+                || !self.key.has_key
+                || self.key.reject_all
                 || self.voice_client() != Some(id)
-                || !self.client(id).is_some_and(|c| c.proto == super::Proto::Noise)
+                || !self
+                    .client(id)
+                    .is_some_and(|c| c.proto == super::Proto::Noise)
             {
                 return;
             }
             if args[0].s.is_empty() && args[1].s.is_empty() {
                 self.set_bridge(None);
-            } else if args[0].s.len() <= 64 && args[1].s.len() == 44
+            } else if args[0].s.len() <= 64
+                && args[1].s.len() == 44
                 && let Ok(endpoint) = std::str::from_utf8(args[0].s)
                 && let Ok(addr) = endpoint.parse::<std::net::SocketAddr>()
-                && addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+                && addr.port() != 0
+                && !addr.ip().is_unspecified()
+                && !addr.ip().is_multicast()
                 && let Some(psk) = crate::key::decode_psk(args[1].s)
-                && psk != [0; 32] && psk != self.key.psk
+                && psk != [0; 32]
+                && psk != self.key.psk
             {
                 self.set_bridge(Some(super::BridgeTarget { addr, psk }));
             }
