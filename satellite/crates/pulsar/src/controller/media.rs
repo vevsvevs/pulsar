@@ -37,6 +37,9 @@ impl Controller {
         } else {
             master * if self.ducked { DUCK_GAIN } else { 1.0 }
         };
+        if let Some(live) = &self.live {
+            live.gain(if self.st.muted { 0.0 } else { master });
+        }
         self.player.set_channel_gain(Channel::Music, music);
         self.player
             .set_channel_gain(Channel::Announce, if self.st.muted { 0.0 } else { master });
@@ -197,6 +200,7 @@ impl Controller {
             if cmd.announcement == Some(true) {
                 self.cancel_enrollment(false);
                 self.discard_question();
+                self.stop_realtime();
                 // Media-player announcements report completion through state only.
                 self.announcing = true;
                 self.announce_seq += 1;

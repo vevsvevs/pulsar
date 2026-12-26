@@ -32,6 +32,7 @@ fn selftest(compilation_time: &str) -> (DeviceIdentity, ApiConfig) {
         light_effects: s(&["Rainbow", "Pulse"]),
         clock_faces: s(&["None", "Smiley"]),
         music_styles: s(&["Off", "All styles", "Spectrum"]),
+        realtime_words: Vec::new(),
         thinking_sounds: s(&["Off", "Wood", "Drop"]),
         case_colors: s(&["None", "blue"]),
         clock_music_styles: s(&["Off", "Levels"]),

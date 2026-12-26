@@ -417,6 +417,9 @@ impl Controller {
     /// AnnounceFinished owed for the answer belongs to the lost client: the next one could be
     /// waiting for an announcement, which that message would end.
     pub(super) fn voice_link_lost(&mut self) {
+        if self.live.is_some() {
+            return;
+        }
         self.run.reset();
         self.followup = logic::Followup::default();
         self.tts_report_owed = false;
@@ -456,7 +459,8 @@ impl Controller {
             return;
         }
         self.interrupt_thinking_cue();
-        let voice = self.api.voice_subscribed();
+        let voice = self.api.voice_subscribed()
+            || self.is_realtime_word(logic::wake_word_phrase(model));
         self.bt_voice_until_ms = 0;
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
         self.commands_blocked_until_ms = 0;
@@ -500,6 +504,17 @@ impl Controller {
             if self.phase == Phase::Speaking || self.announcing {
                 self.interrupt_speech(); // barge-in: cut the answer short
             }
+            let phrase = match &start {
+                PipelineStart::WakeWord(phrase) | PipelineStart::Arbitrated(phrase) => phrase.as_str(),
+                _ => "",
+            };
+            if self.is_realtime_word(phrase) {
+                // Завершить предыдущий run и отчитаться HA до начала отдельного сеанса.
+                self.finish_interaction();
+                self.run.reset();
+                self.start_realtime(preroll);
+                return;
+            }
             self.start_pipeline(start, preroll);
         }
         self.open_bluetooth_voice_window();
@@ -514,7 +529,8 @@ impl Controller {
     pub(super) fn arbitration_done(&mut self, won: bool, best: &Claim, peers: usize) {
         self.arbitrating = false;
         self.arb_claim = None;
-        let voice = std::mem::take(&mut self.arb_captures_voice) && self.api.voice_subscribed();
+        let voice = std::mem::take(&mut self.arb_captures_voice)
+            && (self.api.voice_subscribed() || self.is_realtime_word(&self.arb_phrase));
         let audio = std::mem::take(&mut self.arb_audio);
         let command = std::mem::take(&mut self.arb_command);
         if !won {
@@ -588,7 +604,7 @@ impl Controller {
 
     // ---------------- pipeline ----------------
 
-    /// The only way into LISTENING (the watchdog bounds it).
+    /// Штатный Assist ограничен watchdog, у Realtime свой тайм-аут.
     fn start_pipeline(&mut self, start: PipelineStart, preroll: Vec<i16>) {
         let (announce, question, explicit, phrase) = match start {
             PipelineStart::Announcement { route, question } => {
@@ -713,6 +729,9 @@ impl Controller {
     }
 
     pub(super) fn on_voice_event(&mut self, ev: VaEvent, data: &HashMap<String, String>) {
+        if self.live.is_some() {
+            return;
+        }
         let get = |k: &str| data.get(k).map_or("", String::as_str);
         let code = ev.code();
         if ev != VaEvent::IntentProgress {
@@ -1037,6 +1056,9 @@ impl Controller {
         }
         self.drop_unfinished_verification();
         self.identity_reset(false);
+        if self.live.take().is_some() {
+            self.api.live_stop();
+        }
         self.stop_thinking_sound();
         self.timers.cancel(Tk::FollowupWait);
         // The dialog may end before its run does (answer cut short, cancel, timeout): stop the
@@ -1089,7 +1111,10 @@ impl Controller {
     }
 
     pub(super) fn on_voice_start_failed(&mut self, run: u64) {
-        if run != self.voice_run || !matches!(self.phase, Phase::Listening | Phase::Processing) {
+        if self.live.is_some()
+            || run != self.voice_run
+            || !matches!(self.phase, Phase::Listening | Phase::Processing)
+        {
             return;
         }
         self.run.awaiting_run_start = false; // no run follows
@@ -1097,7 +1122,10 @@ impl Controller {
     }
 
     pub(super) fn on_voice_audio_overflow(&mut self, run: u64) {
-        if run != self.voice_run || !matches!(self.phase, Phase::Listening | Phase::Processing) {
+        if self.live.is_some()
+            || run != self.voice_run
+            || !matches!(self.phase, Phase::Listening | Phase::Processing)
+        {
             return;
         }
         self.stop_sent = true; // by the server itself
@@ -1202,6 +1230,7 @@ impl Controller {
             self.cancel_enrollment(false);
             self.discard_question();
         }
+        self.stop_realtime();
         if self.phase == Phase::Idle {
             info!("{}", messages::announce(language(), &req.text));
         } else {
@@ -1280,6 +1309,7 @@ impl Controller {
             TimerEvent::Finished => {
                 self.ha_timers.remove(&t.id);
                 if !self.timer_ringing {
+                    self.stop_realtime();
                     self.timer_ringing = true;
                     self.timer_ring_started_ms = now_ms();
                     self.update_duck();
@@ -1471,6 +1501,12 @@ impl Controller {
             if logic::hold_command(self.bt.is_some(), &self.arb_command, command) {
                 self.arb_command = word.to_owned();
                 info!("{}", messages::command_held(language(), word));
+            }
+            return;
+        }
+        if self.live.is_some() {
+            if matches!(command, Some(VoiceCommand::Stop)) {
+                self.finish_interaction();
             }
             return;
         }

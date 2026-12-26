@@ -204,6 +204,13 @@ pub(crate) enum Cmd {
     },
     VoiceRequestStop,
     VoiceSendAudio(Vec<i16>),
+    LiveStart(
+        String,
+        tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
+        tokio::sync::watch::Sender<u64>,
+    ),
+    LiveAudio(Vec<i16>),
+    LiveStop,
     VoiceAnnounceFinished {
         route: AnnounceRoute,
         success: bool,
@@ -272,6 +279,7 @@ fn new_server(id: DeviceIdentity, mut cfg: ApiConfig, listener: ApiListener) -> 
         voice_seq: 0,
         voice_epoch: 0,
         run: 0,
+        live: Live::default(),
         wake_request_seq: 0,
         pending_wake_request: None,
         audio_overflowed: false,
@@ -662,6 +670,37 @@ enum Wake {
     },
 }
 
+// Частные типы сообщений на том же зашифрованном соединении Native API.
+// См. docs/realtime.md. Подписка не участвует в выборе владельца обычного Assist.
+const LIVE_SUBSCRIBE: u32 = 60000;
+const LIVE_START: u32 = 60001;
+const LIVE_AUDIO: u32 = 60002;
+const LIVE_REPLY: u32 = 60003;
+const LIVE_STOP: u32 = 60004;
+// ~1 s of microphone audio; Assist's larger queue is inappropriate for live speech.
+const LIVE_AUDIO_BACKLOG_LIMIT: usize = 32 * 1024;
+
+struct LiveDown {
+    audio: tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
+    interrupt: tokio::sync::watch::Sender<u64>,
+    input_closed: bool,
+}
+
+#[derive(Default)]
+struct Live {
+    peer: Option<u64>,
+    id: u32,
+    down: Option<LiveDown>,
+}
+
+impl Live {
+    fn header(&self) -> Writer {
+        let mut w = Writer::new();
+        w.u32(1, self.id, false);
+        w
+    }
+}
+
 struct Server {
     id: DeviceIdentity,
     cfg: ApiConfig,
@@ -687,6 +726,7 @@ struct Server {
     voice_epoch: u64,
     /// Run id of the last voice_request_start: the run the voice events belong to.
     run: u64,
+    live: Live,
     wake_request_seq: u64,
     pending_wake_request: Option<u64>,
     /// Mic audio stopped for this run (backlog).
@@ -891,6 +931,10 @@ impl Server {
             return;
         };
         let c = self.clients.remove(i);
+        if self.live.peer == Some(id) {
+            self.live.peer = None;
+            self.live.down = None;
+        }
         let Client {
             stream,
             peer,
@@ -1582,6 +1626,37 @@ impl Server {
 
     fn command(&mut self, cmd: Cmd) {
         match cmd {
+            Cmd::LiveStart(word, audio, interrupt) => {
+                self.live_stop();
+                if let Some(peer) = self.live.peer {
+                    self.live.id = self.live.id.wrapping_add(1).max(1);
+                    self.live.down = Some(LiveDown {
+                        audio,
+                        interrupt,
+                        input_closed: false,
+                    });
+                    let mut w = self.live.header();
+                    w.str(2, &word, false);
+                    self.send_msg(peer, LIVE_START, &w);
+                }
+            }
+            Cmd::LiveAudio(pcm) => {
+                if let Some(peer) = self.live.peer
+                    && self.live.down.as_ref().is_some_and(|d| !d.input_closed)
+                {
+                    if self
+                        .client(peer)
+                        .is_some_and(|c| c.backlog() > LIVE_AUDIO_BACKLOG_LIMIT)
+                    {
+                        self.live_stop();
+                    } else {
+                        let mut w = self.live.header();
+                        w.pcm16(2, &pcm);
+                        self.send_msg(peer, LIVE_AUDIO, &w);
+                    }
+                }
+            }
+            Cmd::LiveStop => self.live_stop(),
             Cmd::VoiceRequestStart {
                 run,
                 phrase,
@@ -1663,6 +1738,14 @@ impl Server {
         w.str(5, phrase, false);
         self.audio_overflowed = false;
         self.send_msg(vc, msg::VA_REQUEST, &w);
+    }
+
+    fn live_stop(&mut self) {
+        if self.live.down.take().is_some()
+            && let Some(peer) = self.live.peer
+        {
+            self.send_msg(peer, LIVE_STOP, &self.live.header());
+        }
     }
 
     fn voice_request_stop(&mut self) {

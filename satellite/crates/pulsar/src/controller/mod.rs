@@ -6,6 +6,7 @@
 mod entities;
 mod logic;
 mod media;
+mod realtime;
 mod speaker;
 mod speaker_start;
 mod speech_numbers;
@@ -240,6 +241,7 @@ pub struct Controller {
     /// Id of the last voice_request_start: VoiceStartFailed / VoiceAudioOverflow of another
     /// run are ignored.
     voice_run: u64,
+    live: Option<realtime::Session>,
     tts_url: String,
     tts_played: bool,
     speech_display: speech_numbers::SpeechDisplay,
@@ -424,7 +426,14 @@ impl Controller {
                 (None, None)
             }
         };
+        let realtime_words: Vec<_> = std::iter::once("Off".to_owned())
+            .chain(wake_names.iter().map(|id| logic::wake_word_phrase(id).to_owned()))
+            .collect();
+        if !realtime_words.contains(&st.realtime_word) {
+            st.realtime_word = "Off".into();
+        }
         let cfg = ApiConfig {
+            realtime_words,
             wake_words: wake_names.into_iter().map(wake_word_info).collect(),
             active_wake_words: Vec::new(),
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),
@@ -720,6 +729,7 @@ impl Controller {
             run: RunBinding::default(),
             stop_sent: false,
             voice_run: 0,
+            live: None,
             tts_url: String::new(),
             tts_played: false,
             speech_display: speech_numbers::SpeechDisplay::default(),
@@ -808,6 +818,13 @@ impl Controller {
                 _ = self.int.recv() => {
                     info!("{}", messages::exit_signal(language(), libc::SIGINT));
                     break ExitReason::Signal;
+                }
+                ok = realtime::finished(&mut self.live) => {
+                    self.stop_realtime();
+                    if !ok {
+                        self.show_ui(UiState::Error);
+                        self.timers.set(Tk::UiAfterNotSubscribed, 1500);
+                    }
                 }
                 ev = recv(&mut self.rx.input) => match ev {
                     Some(ev) => self.on_input(ev),
@@ -980,7 +997,9 @@ impl Controller {
                 if self.mic_muted() {
                     return;
                 }
-                if self.phase == Phase::Listening {
+                if self.live.is_some() {
+                    self.api.live_audio(pcm);
+                } else if self.phase == Phase::Listening {
                     if self.speaker_hears()
                         && let Some(speaker) = &mut self.speaker
                     {

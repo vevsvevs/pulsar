@@ -860,6 +860,74 @@ async fn noise_provisioning_and_key_change() {
 }
 
 #[tokio::test]
+async fn realtime_noise_owner_and_session() {
+    let dir = TmpDir::new("live");
+    let path = dir.path().join("api_key");
+    std::fs::write(&path, format!("{KEY_B64}\n")).unwrap();
+    local()
+        .run_until(async {
+            let (h, _rx, port) = start(Some(path));
+            let key = crate::key::decode_psk(KEY_B64.as_bytes()).unwrap();
+            let mut app = Peer::noise(port, &key).await.unwrap();
+            app.hello("Realtime").await;
+            app.send(LIVE_SUBSCRIBE, &Writer::new()).await;
+            let ack = app.expect(LIVE_SUBSCRIBE).await;
+            assert_eq!(field(&ack, 1).unwrap().u32(), 1);
+            let mut ha = Peer::noise(port, &key).await.unwrap();
+            ha.hello("HA").await;
+            ha.send(LIVE_SUBSCRIBE, &Writer::new()).await;
+            let ack = ha.expect(LIVE_SUBSCRIBE).await;
+            assert_eq!(field(&ack, 1).unwrap().u32(), 0);
+
+            let mut rx = h.live_start("Яндекс".into());
+            let start = app.expect(LIVE_START).await;
+            let id = field(&start, 1).unwrap().u32();
+            assert_ne!(id, 0);
+            assert_eq!(field(&start, 2).unwrap().str(), "Яндекс");
+            h.live_audio(vec![1, -1]);
+            let audio = app.expect(LIVE_AUDIO).await;
+            assert_eq!(field(&audio, 2).unwrap().data, &[1, 0, 255, 255]);
+            let reply = |session, data: &[u8]| {
+                let mut w = Writer::new();
+                w.u32(1, session, false);
+                w.bytes(2, data, true);
+                w
+            };
+            ha.send(LIVE_REPLY, &reply(id, &[2])).await;
+            ha.sync().await;
+            app.send(LIVE_REPLY, &reply(id + 1, &[2])).await;
+            app.send(LIVE_REPLY, &reply(id, &[])).await;
+            timeout(Duration::from_secs(2), rx.interrupt.changed()).await.unwrap().unwrap();
+            assert_eq!(*rx.interrupt.borrow_and_update(), 1);
+            assert!(rx.audio.try_recv().is_err());
+            app.send(LIVE_REPLY, &reply(id, &[2])).await;
+            let packet = timeout(Duration::from_secs(2), rx.audio.recv()).await.unwrap();
+            assert_eq!(packet, Some((1, vec![2])));
+            h.live_audio(vec![1, -1]);
+            assert!(app.sync().await.is_empty());
+            h.live_stop();
+            app.expect(LIVE_STOP).await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn realtime_rejects_plaintext() {
+    local()
+        .run_until(async {
+            let (h, _rx, port) = start(None);
+            let mut p = Peer::connect(port).await;
+            p.hello("Realtime").await;
+            p.send(LIVE_SUBSCRIBE, &Writer::new()).await;
+            let ack = p.expect(LIVE_SUBSCRIBE).await;
+            assert_eq!(field(&ack, 1).unwrap().u32(), 0);
+            let mut rx = h.live_start("Яндекс".into());
+            assert!(timeout(Duration::from_secs(2), rx.interrupt.changed()).await.unwrap().is_err());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn noise_frame_errors() {
     let dir = TmpDir::new("noise-err");
     let key_path = dir.path().join("api_key");

@@ -71,6 +71,7 @@ pub struct Settings {
     /// User ring light.
     pub light: LightState,
     pub wake_word: String,
+    pub realtime_word: String,
     pub second_wake_word: String,
     /// Фраза была сохранена или выбрана; до этого `wake_word=` не пишется.
     pub has_wake_word: bool,
@@ -132,6 +133,7 @@ impl Default for Settings {
             clock_scroll_ms: 400,
             light: LightState::default(),
             wake_word: "alisa".into(),
+            realtime_word: "Off".into(),
             second_wake_word: String::new(),
             has_wake_word: false,
             tz: "MSK-3".into(),
@@ -214,6 +216,7 @@ impl Settings {
     /// from either daemon's own writes.
     pub fn parse(&mut self, text: &[u8]) {
         self.second_wake_word.clear();
+        self.realtime_word = "Off".into();
         self.language = Language::default();
         self.thinking_sound = None;
         for line in text.split(|&b| b == b'\n') {
@@ -248,6 +251,7 @@ impl Settings {
                 b"light_g" => self.light.g = fv,
                 b"light_b" => self.light.b = fv,
                 b"light_effect" => self.light.effect = v,
+                b"realtime_word" => self.realtime_word = v,
                 b"wake_word_2" => self.second_wake_word = v,
                 b"wake_word" => {
                     self.wake_word = v;
@@ -312,6 +316,11 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let f = |v: f32| g6(f64::from(v));
         let b = |v: bool| u8::from(v);
+        let realtime = if self.realtime_word == "Off" {
+            String::new()
+        } else {
+            format!("realtime_word={}\n", self.realtime_word)
+        };
         let second = if self.second_wake_word.is_empty() {
             String::new()
         } else {
@@ -325,7 +334,7 @@ impl Settings {
         format!(
             "volume2={}\nvolume={}\nmuted={}\nmic_muted={}\nclock_on={}\nclock_brightness={}\n\
              clock_scroll_ms={}\nlight_on={}\nlight_brightness={}\nlight_r={}\nlight_g={}\n\
-             light_b={}\nlight_effect={}\n{wake_key}{wake_word}{wake_end}{second}tz={}\n\
+             light_b={}\nlight_effect={}\n{wake_key}{wake_word}{wake_end}{second}{realtime}tz={}\n\
              auto_update={}\nupdate_attempt={}\nzigbee_role={}\nzigbee_flash_failed={:x}\n\
              nearest_answers={}\nmusic_viz={}\n\
              led_speed={}\nvoice_indication={}\nthinking_sound={}\nled_case_color={}\nclock_music={}\n\

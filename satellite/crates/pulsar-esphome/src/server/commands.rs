@@ -12,7 +12,7 @@ use super::entities::{CLOCK_TEXT_MAX, LED_SPEED_MAX, LED_SPEED_MIN, clamp01, key
 use super::speaker_rpc::SPEAKER_SERVICE_KEY;
 use super::{Server, Timer, msg};
 use crate::messages as m;
-use crate::proto::{Reader, WireType, zigzag32};
+use crate::proto::{Reader, WireType, Writer, zigzag32};
 use crate::types::{
     ActionId, AnnounceRequest, ApiEvent, ButtonId, LightState, MediaCommand, MediaCommandRequest,
     NumberId, SelectId, SwitchId, TextId, TimerEvent, TimerInfo, UpdateCommand, VaEvent,
@@ -165,6 +165,46 @@ impl Server {
                 }
                 info!("{}", m::announce(language(), &a.text, &a.media_id));
                 self.emit(ApiEvent::Announce(a));
+            }
+            super::LIVE_SUBSCRIBE => {
+                if self.live.peer.is_none()
+                    && self.client(id).is_some_and(|c| c.hello && c.proto == super::Proto::Noise)
+                {
+                    self.live.peer = Some(id);
+                }
+                let mut reply = Writer::new();
+                reply.u32(1, u32::from(self.live.peer == Some(id)), true);
+                self.send_msg(id, super::LIVE_SUBSCRIBE, &reply);
+            }
+            super::LIVE_REPLY if self.live.peer == Some(id) => {
+                let mut session = 0;
+                let mut audio = None;
+                while let Some(f) = r.next() {
+                    match f.num {
+                        1 => session = f.u32(),
+                        2 if f.wt == WireType::Len => audio = Some(f.data),
+                        _ => {}
+                    }
+                }
+                if session == self.live.id
+                    && let Some(down) = &mut self.live.down
+                    && !down.input_closed
+                    && let Some(data) = audio
+                {
+                    if data.is_empty() {
+                        down.interrupt.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                    } else {
+                        let epoch = *down.interrupt.borrow();
+                        if data.len() > 3840
+                            || !(matches!(data, [1] | [2]) || data.len().is_multiple_of(4))
+                            || down.audio.try_send((epoch, data.to_vec())).is_err()
+                        {
+                            self.live_stop();
+                        } else if data == [2] {
+                            down.input_closed = true;
+                        }
+                    }
+                }
             }
             msg::VA_CONFIG_REQ => self.on_va_config(id),
             msg::VA_SET_CONFIG => self.on_va_set_config(r),
@@ -353,6 +393,12 @@ impl Server {
                 2 => s = f.str(),
                 _ => {}
             }
+        }
+        if k == key::SELECT_REALTIME_WORD {
+            if self.cfg.realtime_words.contains(&s) {
+                self.emit(ApiEvent::Select(SelectId::RealtimeWord, s));
+            }
+            return;
         }
         let (id, options, what): (_, _, fn(Language) -> &'static str) = match k {
             key::SELECT_ZIGBEE_MODE => (

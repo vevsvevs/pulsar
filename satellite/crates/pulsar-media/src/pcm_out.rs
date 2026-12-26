@@ -709,6 +709,43 @@ impl Writer {
     }
 }
 
+/// Отдельный поток с тем же управлением уровнем и сбросом очереди, что у ANNOUNCE.
+pub struct LiveOutput(Output);
+
+impl LiveOutput {
+    pub fn open(
+        model: &'static Model,
+        notify: impl Fn(u64, bool) + Send + 'static,
+    ) -> Option<Self> {
+        Output::spawn(
+            model,
+            Box::new(move |event| match event {
+                OutEvent::Started(_) => {}
+                OutEvent::PlayedOut(id) => notify(id, true),
+                OutEvent::Failed(id) => notify(id, false),
+            }),
+        )
+        .map(Self)
+    }
+
+    pub fn start(&mut self, id: u64) -> Option<UnixStream> {
+        self.0.begin(id, None)?;
+        self.0.item.as_ref()?.sink_end.try_clone().ok()
+    }
+
+    pub fn gain(&self, value: f32) {
+        self.0.set_gain(f64::from(value));
+    }
+
+    pub fn end(&mut self) {
+        self.0.end();
+    }
+
+    pub fn interrupt(&mut self) {
+        self.0.flush();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

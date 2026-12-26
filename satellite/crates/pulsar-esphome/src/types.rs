@@ -49,6 +49,8 @@ pub struct ApiConfig {
     pub clock_faces: Vec<String>,
     /// Select «Music visualization» options.
     pub music_styles: Vec<String>,
+    /// Варианты «Realtime wake word», первым идёт «Off».
+    pub realtime_words: Vec<String>,
     /// Варианты «Thinking sound», первым идёт «Off».
     pub thinking_sounds: Vec<String>,
     /// Select «Case color» options, "None" first.
@@ -96,6 +98,7 @@ impl Default for ApiConfig {
             light_effects: Vec::new(),
             clock_faces: Vec::new(),
             music_styles: Vec::new(),
+            realtime_words: Vec::new(),
             thinking_sounds: vec!["Off".into()],
             case_colors: Vec::new(),
             clock_music_styles: Vec::new(),
@@ -399,6 +402,7 @@ pub enum SelectId {
     ClockFormat = 6,
     Language = 7,
     ThinkingSound = 8,
+    RealtimeWord = 9,
 }
 
 #[repr(u32)]

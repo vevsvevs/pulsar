@@ -47,7 +47,28 @@ pub struct ApiHandle {
     shared: Rc<Shared>,
 }
 
+/// PCM tagged with the current output generation. Interrupts bypass the PCM queue.
+pub struct LiveInput {
+    pub audio: tokio::sync::mpsc::Receiver<(u64, Vec<u8>)>,
+    pub interrupt: tokio::sync::watch::Receiver<u64>,
+}
+
 impl ApiHandle {
+    pub fn live_start(&self, word: String) -> LiveInput {
+        let (tx, audio) = tokio::sync::mpsc::channel(16);
+        let (ctl, interrupt) = tokio::sync::watch::channel(0);
+        self.send(Cmd::LiveStart(word, tx, ctl));
+        LiveInput { audio, interrupt }
+    }
+
+    pub fn live_audio(&self, pcm: Vec<i16>) {
+        self.send(Cmd::LiveAudio(pcm));
+    }
+
+    pub fn live_stop(&self) {
+        self.send(Cmd::LiveStop);
+    }
+
     /// Some client completed hello.
     ///
     /// Unlike the C++ server, a write error or a client that stopped reading never closes a

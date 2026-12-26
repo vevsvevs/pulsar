@@ -19,15 +19,18 @@ fn golden(name: &str) -> Vec<u8> {
 }
 
 #[test]
-fn second_wake_word_roundtrip() {
+fn realtime_selection_roundtrip() {
     let mut settings = Settings::default();
-    settings.parse(b"wake_word=alisa\nwake_word_2=yandex\n");
+    assert_eq!(settings.realtime_word, "Off");
+    settings.parse("wake_word=alisa\nwake_word_2=yandex\nrealtime_word=Яндекс\n".as_bytes());
     let mut restored = Settings::default();
     restored.parse(settings.serialize().as_bytes());
     assert_eq!(restored.wake_word, "alisa");
     assert_eq!(restored.second_wake_word, "yandex");
+    assert_eq!(restored.realtime_word, "Яндекс");
     restored.parse(b"wake_word=alisa\n");
     assert!(restored.second_wake_word.is_empty());
+    assert_eq!(restored.realtime_word, "Off");
 }
 
 #[test]
