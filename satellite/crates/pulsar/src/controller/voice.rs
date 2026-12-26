@@ -29,7 +29,6 @@ pub(super) enum DialogFailure {
 
 enum PipelineStart {
     Button,
-    Automatic,
     Announcement {
         route: AnnounceRoute,
         question: Option<Question>,
@@ -602,7 +601,6 @@ impl Controller {
             }
             PipelineStart::Followup => (None, None, false, self.dialog_wake_phrase.clone()),
             PipelineStart::Button => (None, None, true, String::new()),
-            PipelineStart::Automatic => (None, None, false, String::new()),
         };
         let kind = question.as_ref().map_or(QuestionKind::Plain, |q| q.kind);
         if self.mic_muted() {

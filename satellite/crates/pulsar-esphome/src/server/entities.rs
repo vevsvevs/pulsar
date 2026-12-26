@@ -63,7 +63,7 @@ pub(super) mod key {
     pub const EVENT_VOICE_COMMAND: u32 = 44;
     pub const SELECT_LANGUAGE: u32 = 45;
     pub const SELECT_THINKING_SOUND: u32 = 46;
-    pub const ACTION_REALTIME_BRIDGE: u32 = 50;
+    pub const ACTION_REALTIME_BRIDGE: u32 = 60;
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
     // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
     pub const TEXT_SPEAKER: u32 = 54;

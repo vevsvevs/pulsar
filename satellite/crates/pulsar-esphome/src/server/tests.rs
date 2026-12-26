@@ -961,11 +961,16 @@ async fn realtime_noise_owner_and_session() {
             ha.sync().await;
             app.send(LIVE_REPLY, &reply(id + 1, &[2])).await;
             app.send(LIVE_REPLY, &reply(id, &[])).await;
-            timeout(Duration::from_secs(2), rx.interrupt.changed()).await.unwrap().unwrap();
+            timeout(Duration::from_secs(2), rx.interrupt.changed())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(*rx.interrupt.borrow_and_update(), 1);
             assert!(rx.audio.try_recv().is_err());
             app.send(LIVE_REPLY, &reply(id, &[2])).await;
-            let packet = timeout(Duration::from_secs(2), rx.audio.recv()).await.unwrap();
+            let packet = timeout(Duration::from_secs(2), rx.audio.recv())
+                .await
+                .unwrap();
             assert_eq!(packet, Some((1, vec![2])));
             h.live_audio(vec![1, -1]);
             assert!(app.sync().await.is_empty());
@@ -991,7 +996,12 @@ async fn realtime_rejects_plaintext() {
             let ack = p.expect(LIVE_SUBSCRIBE).await;
             assert_eq!(field(&ack, 1).unwrap().u32(), 0);
             let mut rx = h.live_start("Яндекс".into());
-            assert!(timeout(Duration::from_secs(2), rx.interrupt.changed()).await.unwrap().is_err());
+            assert!(
+                timeout(Duration::from_secs(2), rx.interrupt.changed())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
         })
         .await;
 }

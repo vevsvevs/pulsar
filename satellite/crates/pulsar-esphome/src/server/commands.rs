@@ -197,7 +197,8 @@ impl Server {
                     && let Some(data) = audio
                 {
                     if data.is_empty() {
-                        down.interrupt.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                        down.interrupt
+                            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
                     } else {
                         let epoch = *down.interrupt.borrow();
                         if data.len() > 3840
