@@ -6,9 +6,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -191,6 +192,7 @@ fn poll_accept(
 pub(crate) struct Shared {
     pub connected: Cell<bool>,
     pub voice_subscribed: Cell<bool>,
+    pub live_ready: Cell<bool>,
     pub mdns_txt: RefCell<Vec<String>>,
     /// Last voice run id handed out (written by the handle only).
     pub run_seq: Cell<u64>,
@@ -254,6 +256,7 @@ fn new_server(id: DeviceIdentity, mut cfg: ApiConfig, listener: ApiListener) -> 
     let shared = Rc::new(Shared {
         connected: Cell::new(false),
         voice_subscribed: Cell::new(false),
+        live_ready: Cell::new(false),
         mdns_txt: RefCell::new(txt_records(&id, cfg.key_path.is_some(), key.has_key)),
         run_seq: Cell::new(0),
     });
@@ -280,6 +283,8 @@ fn new_server(id: DeviceIdentity, mut cfg: ApiConfig, listener: ApiListener) -> 
         voice_epoch: 0,
         run: 0,
         live: Live::default(),
+        bridge_target: None,
+        bridge_dial: None,
         wake_request_seq: 0,
         pending_wake_request: None,
         audio_overflowed: false,
@@ -556,6 +561,8 @@ struct Client {
     log_level: u32,
     proto: Proto,
     noise: Noise,
+    // Исходящий клиент имеет отдельный ключ и доступ только к сообщениям Realtime.
+    bridge_psk: Option<key::Psk>,
 }
 
 impl Client {
@@ -663,6 +670,7 @@ enum Wake {
     Closed,
     Logs,
     Accept(io::Result<(TcpStream, SocketAddr)>),
+    BridgeConnected(Option<TcpStream>),
     Io {
         id: u64,
         readable: bool,
@@ -670,7 +678,7 @@ enum Wake {
     },
 }
 
-// Частные типы сообщений на том же зашифрованном соединении Native API.
+// Частные типы сообщений на отдельном исходящем соединении Native API.
 // См. docs/realtime.md. Подписка не участвует в выборе владельца обычного Assist.
 const LIVE_SUBSCRIBE: u32 = 60000;
 const LIVE_START: u32 = 60001;
@@ -701,6 +709,14 @@ impl Live {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BridgeTarget {
+    addr: SocketAddr,
+    psk: key::Psk,
+}
+
+type BridgeDial = Pin<Box<dyn Future<Output = Option<TcpStream>>>>;
+
 struct Server {
     id: DeviceIdentity,
     cfg: ApiConfig,
@@ -727,6 +743,8 @@ struct Server {
     /// Run id of the last voice_request_start: the run the voice events belong to.
     run: u64,
     live: Live,
+    bridge_target: Option<BridgeTarget>,
+    bridge_dial: Option<BridgeDial>,
     wake_request_seq: u64,
     pending_wake_request: Option<u64>,
     /// Mic audio stopped for this run (backlog).
@@ -761,6 +779,12 @@ impl Server {
                 t = self.timers.next() => Wake::Timer(t),
                 cmd = self.cmds.recv() => cmd.map_or(Wake::Closed, Wake::Cmd),
                 () = self.log_notify.notified() => Wake::Logs,
+                stream = async {
+                    match self.bridge_dial.as_mut() {
+                        Some(dial) => dial.await,
+                        None => std::future::pending().await,
+                    }
+                } => Wake::BridgeConnected(stream),
                 r = poll_fn(|cx| poll_accept(&self.listener, cx)), if !self.accept_paused => {
                     Wake::Accept(r)
                 }
@@ -778,6 +802,12 @@ impl Server {
                 Wake::Closed => break,
                 Wake::Logs => self.drain_logs(),
                 Wake::Accept(r) => self.accept_queued(r).await,
+                Wake::BridgeConnected(stream) => {
+                    self.bridge_dial = None;
+                    if let (Some(stream), Some(target)) = (stream, self.bridge_target) {
+                        self.add_client(stream, target.addr, Some(target.psk));
+                    }
+                }
                 Wake::Io {
                     id,
                     readable,
@@ -806,7 +836,7 @@ impl Server {
     }
 
     fn ready(&self) -> bool {
-        self.clients.iter().any(|c| c.hello)
+        self.clients.iter().any(|c| c.hello && c.bridge_psk.is_none())
     }
 
     fn voice_owner(&self) -> Option<&Client> {
@@ -887,11 +917,47 @@ impl Server {
     }
 
     fn on_accept(&mut self, stream: TcpStream, addr: SocketAddr) {
-        if self.clients.iter().filter(|c| !c.hello).count() >= MAX_PENDING
-            && let Some(oldest) = self.clients.iter().find(|c| !c.hello).map(|c| c.id)
+        if self.clients.iter().filter(|c| !c.hello && c.bridge_psk.is_none()).count() >= MAX_PENDING
+            && let Some(oldest) = self.clients.iter().find(|c| !c.hello && c.bridge_psk.is_none()).map(|c| c.id)
         {
             self.close_client(oldest, m::superseded);
         }
+        self.add_client(stream, addr, None);
+    }
+
+    fn set_bridge(&mut self, target: Option<BridgeTarget>) {
+        if self.bridge_target == target {
+            return;
+        }
+        self.bridge_dial = None;
+        self.bridge_target = target;
+        if let Some(id) = self.clients.iter().find(|c| c.bridge_psk.is_some()).map(|c| c.id) {
+            self.close_client(id, m::superseded);
+        }
+        self.dial_bridge();
+    }
+
+    fn dial_bridge(&mut self) {
+        if self.bridge_dial.is_none()
+            && let Some(target) = self.bridge_target
+            && !self.clients.iter().any(|c| c.bridge_psk.is_some())
+        {
+            self.bridge_dial = Some(Box::pin(async move {
+                tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target.addr))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }));
+        }
+    }
+
+    fn set_live_ready(&mut self, ready: bool) {
+        if self.shared.live_ready.replace(ready) != ready {
+            self.emit(ApiEvent::LiveReady(ready));
+        }
+    }
+
+    fn add_client(&mut self, stream: TcpStream, addr: SocketAddr, bridge_psk: Option<key::Psk>) {
         configure_socket(&stream);
         let now = Instant::now();
         let peer = addr.to_string();
@@ -921,8 +987,9 @@ impl Server {
             ping_outstanding: false,
             last_time_req: now,
             log_level: 0,
-            proto: Proto::Unknown,
+            proto: if bridge_psk.is_some() { Proto::Noise } else { Proto::Unknown },
             noise: Noise::ClientHello,
+            bridge_psk,
         });
     }
 
@@ -934,6 +1001,7 @@ impl Server {
         if self.live.peer == Some(id) {
             self.live.peer = None;
             self.live.down = None;
+            self.set_live_ready(false);
         }
         let Client {
             stream,
@@ -941,6 +1009,7 @@ impl Server {
             hello,
             voice,
             log_level,
+            bridge_psk,
             ..
         } = c;
         drop(stream);
@@ -953,7 +1022,7 @@ impl Server {
         if log_level != 0 {
             self.update_log_sink();
         }
-        if !hello {
+        if !hello || bridge_psk.is_some() {
             return;
         }
         if voice {
@@ -1000,7 +1069,9 @@ impl Server {
     }
 
     fn make_room(&mut self) {
-        let (victim, established) = eviction_victim(self.clients.iter().map(Client::standing));
+        let (victim, established) = eviction_victim(
+            self.clients.iter().filter(|c| c.bridge_psk.is_none()).map(Client::standing),
+        );
         if established >= MAX_CLIENTS
             && let Some(victim) = victim
         {
@@ -1200,7 +1271,7 @@ impl Server {
         c.out();
         if let Err(e) = c.noise.start(
             body,
-            &self.key.psk,
+            c.bridge_psk.as_ref().unwrap_or(&self.key.psk),
             &self.id.name,
             &self.mac_plain,
             &mut c.wbuf,
@@ -1214,7 +1285,8 @@ impl Server {
         let has_key = self.key.has_key;
         let reject_all = self.key.reject_all;
         let Some(c) = self.client(id) else { return };
-        if reject_all {
+        let has_key = has_key || c.bridge_psk.is_some();
+        if reject_all && c.bridge_psk.is_none() {
             warn!("{}", m::noise_wrong_key(language(), &c.peer));
             self.noise_reject(id, NoiseReject::MacFailure);
             return;
@@ -1359,6 +1431,7 @@ impl Server {
     // ------------------------------------------------------------ timers
 
     fn tick(&mut self) {
+        self.dial_bridge();
         let now = Instant::now();
         self.for_each_client(|s, id| {
             let Some(c) = s.client(id) else { return };
@@ -1369,19 +1442,22 @@ impl Server {
                 return;
             }
             let idle = now.saturating_duration_since(c.last_rx);
-            if idle > IDLE_DROP {
+            let bridge = c.bridge_psk.is_some();
+            let drop_after = if bridge { Duration::from_secs(15) } else { IDLE_DROP };
+            let ping_after = if bridge { Duration::from_secs(5) } else { IDLE_PING };
+            if idle > drop_after {
                 s.close_client(id, m::keepalive_timeout);
                 return;
             }
             if c.read_end.is_some() {
                 return;
             }
-            if idle > IDLE_PING && !c.ping_outstanding {
+            if idle > ping_after && !c.ping_outstanding {
                 c.ping_outstanding = true;
                 s.send_msg(id, msg::PING_REQ, &Writer::new());
             }
             if s.client(id)
-                .is_some_and(|c| now.saturating_duration_since(c.last_time_req) >= TIME_RESYNC)
+                .is_some_and(|c| c.bridge_psk.is_none() && now.saturating_duration_since(c.last_time_req) >= TIME_RESYNC)
             {
                 s.request_time(id);
             }
@@ -1409,6 +1485,7 @@ impl Server {
     }
 
     fn reload_key(&mut self) {
+        self.set_bridge(None);
         self.key = key::load_key(self.cfg.key_path.as_deref());
         let txt = txt_records(&self.id, self.cfg.key_path.is_some(), self.key.has_key);
         self.shared.mdns_txt.replace(txt.clone());
@@ -1476,6 +1553,17 @@ impl Server {
             self.close_client(id, m::protocol_violation);
             return;
         }
+        // Даже владелец отдельного ключа не может управлять остальными сущностями станции.
+        if c.bridge_psk.is_some()
+            && !matches!(
+                msg_type,
+                msg::HELLO_REQ | msg::DISCONNECT_REQ | msg::DISCONNECT_RESP |
+                    msg::PING_REQ | msg::PING_RESP | LIVE_SUBSCRIBE | LIVE_REPLY
+            )
+        {
+            self.close_client(id, m::protocol_violation);
+            return;
+        }
         match msg_type {
             msg::HELLO_REQ => {
                 let mut info = String::new();
@@ -1489,12 +1577,13 @@ impl Server {
                     }
                 }
                 let first = !c.hello;
+                let bridge = c.bridge_psk.is_some();
                 let mut w = Writer::new();
                 w.u32(1, API_MAJOR, false);
                 w.u32(2, API_MINOR, false);
                 w.str(3, &format!("pulsar {}", self.id.project_version), true);
                 w.str(4, &self.id.name, true);
-                if first {
+                if first && !bridge {
                     self.make_room();
                 }
                 self.send_msg(id, msg::HELLO_RESP, &w);
@@ -1502,8 +1591,10 @@ impl Server {
                 info!("{}", m::hello(language(), &info, major, minor, &c.peer));
                 if first {
                     c.hello = true;
-                    self.emit(ApiEvent::ClientConnected { client_info: info });
-                    self.request_time(id);
+                    if !bridge {
+                        self.emit(ApiEvent::ClientConnected { client_info: info });
+                        self.request_time(id);
+                    }
                 }
             }
             msg::DISCONNECT_REQ => {

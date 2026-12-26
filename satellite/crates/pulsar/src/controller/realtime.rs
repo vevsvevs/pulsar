@@ -32,9 +32,21 @@ pub(super) async fn finished(session: &mut Option<Session>) -> bool {
     }
 }
 
+pub(super) fn effective_word(ready: bool, word: &str) -> &str {
+    if ready { word } else { "Off" }
+}
+
 impl Controller {
     pub(super) fn is_realtime_word(&self, phrase: &str) -> bool {
-        self.st.realtime_word != "Off" && self.st.realtime_word == phrase
+        let word = effective_word(self.api.live_ready(), &self.st.realtime_word);
+        word != "Off" && word == phrase
+    }
+
+    pub(super) fn publish_realtime_word(&self) {
+        self.api.publish_select(
+            pulsar_esphome::SelectId::RealtimeWord,
+            effective_word(self.api.live_ready(), &self.st.realtime_word),
+        );
     }
 
     pub(super) fn stop_realtime(&mut self) {
@@ -44,6 +56,9 @@ impl Controller {
     }
 
     pub(super) fn start_realtime(&mut self, preroll: Vec<i16>) {
+        if !self.api.live_ready() {
+            return;
+        }
         self.cancel_arbitration();
         self.stop_thinking_sound();
         self.timers.cancel(Tk::FollowupWait);
@@ -176,4 +191,11 @@ async fn run(
             },
         }
     }
+}
+
+#[test]
+fn realtime_requires_companion() {
+    assert_eq!(effective_word(false, "Алиса"), "Off");
+    assert_eq!(effective_word(true, "Алиса"), "Алиса");
+    assert_eq!(effective_word(true, "Off"), "Off");
 }

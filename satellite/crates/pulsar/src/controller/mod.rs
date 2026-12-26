@@ -821,7 +821,7 @@ impl Controller {
                 }
                 ok = realtime::finished(&mut self.live) => {
                     self.stop_realtime();
-                    if !ok {
+                    if !ok && self.api.live_ready() {
                         self.show_ui(UiState::Error);
                         self.timers.set(Tk::UiAfterNotSubscribed, 1500);
                     }

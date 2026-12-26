@@ -54,6 +54,10 @@ pub struct LiveInput {
 }
 
 impl ApiHandle {
+    pub fn live_ready(&self) -> bool {
+        self.shared.live_ready.get()
+    }
+
     pub fn live_start(&self, word: String) -> LiveInput {
         let (tx, audio) = tokio::sync::mpsc::channel(16);
         let (ctl, interrupt) = tokio::sync::watch::channel(0);

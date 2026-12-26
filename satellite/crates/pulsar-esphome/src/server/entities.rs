@@ -64,6 +64,7 @@ pub(super) mod key {
     pub const SELECT_LANGUAGE: u32 = 45;
     pub const SELECT_THINKING_SOUND: u32 = 46;
     pub const SELECT_REALTIME_WORD: u32 = 49;
+    pub const ACTION_REALTIME_BRIDGE: u32 = 50;
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
     // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
     pub const TEXT_SPEAKER: u32 = 54;
@@ -783,6 +784,13 @@ impl Server {
                 "bt",
                 key::ACTION_BT,
                 &[("action", SERVICE_ARG_STRING)],
+            ));
+        }
+        if self.cfg.realtime_words.len() > 1 {
+            out.push(action(
+                "realtime_bridge",
+                key::ACTION_REALTIME_BRIDGE,
+                &[("endpoint", SERVICE_ARG_STRING), ("key", SERVICE_ARG_STRING)],
             ));
         }
         out.push((msg::LIST_DONE, Writer::new()));

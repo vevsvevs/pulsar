@@ -120,7 +120,10 @@ impl Peer {
 
     /// Noise session; Err = the server's rejection text.
     async fn noise(port: u16, psk: &Psk) -> Result<Self, String> {
-        let mut p = Self::connect(port).await;
+        Self::noise_with(Self::connect(port).await, psk).await
+    }
+
+    async fn noise_with(mut p: Self, psk: &Psk) -> Result<Self, String> {
         let (init, hello) = Initiator::new(psk);
         p.write(&hello).await;
         let server_hello = p.raw_noise().await.expect("server hello");
@@ -866,18 +869,45 @@ async fn realtime_noise_owner_and_session() {
     std::fs::write(&path, format!("{KEY_B64}\n")).unwrap();
     local()
         .run_until(async {
-            let (h, _rx, port) = start(Some(path));
+            let listener = bind(0).unwrap();
+            let port = listener.port();
+            let mut cfg = config(Some(path));
+            cfg.realtime_words = vec!["Off".into(), "Яндекс".into()];
+            let s = spawn(identity(), cfg, listener);
+            let h = ApiHandle { cmds: s.cmds, shared: s.shared };
+            let _rx = s.events;
             let key = crate::key::decode_psk(KEY_B64.as_bytes()).unwrap();
-            let mut app = Peer::noise(port, &key).await.unwrap();
-            app.hello("Realtime").await;
-            app.send(LIVE_SUBSCRIBE, &Writer::new()).await;
-            let ack = app.expect(LIVE_SUBSCRIBE).await;
-            assert_eq!(field(&ack, 1).unwrap().u32(), 1);
             let mut ha = Peer::noise(port, &key).await.unwrap();
             ha.hello("HA").await;
+            ha.subscribe_voice(true).await;
+            ha.sync().await;
+            assert!(!h.live_ready());
             ha.send(LIVE_SUBSCRIBE, &Writer::new()).await;
             let ack = ha.expect(LIVE_SUBSCRIBE).await;
             assert_eq!(field(&ack, 1).unwrap().u32(), 0);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let mut provision = Writer::new();
+            provision.fixed32(1, entities::key::ACTION_REALTIME_BRIDGE, true);
+            for arg in [endpoint.as_str(), "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="] {
+                let mut value = Writer::new();
+                value.str(4, arg, true);
+                provision.msg(2, &value);
+            }
+            ha.send(msg::EXECUTE_SERVICE_REQ, &provision).await;
+            let (socket, _) = timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+            let mut app = Peer::noise_with(Peer::with(socket), &[7; 32]).await.unwrap();
+            let mut hello = Writer::new();
+            hello.str(1, "Companion", false);
+            hello.u32(2, 1, false);
+            app.send(msg::HELLO_REQ, &hello).await;
+            app.expect(msg::HELLO_RESP).await;
+            app.send(LIVE_SUBSCRIBE, &Writer::new()).await;
+            let ack = app.expect(LIVE_SUBSCRIBE).await;
+            assert_eq!(field(&ack, 1).unwrap().u32(), 1);
+            assert!(h.live_ready());
+            assert!(h.voice_subscribed());
 
             let mut rx = h.live_start("Яндекс".into());
             let start = app.expect(LIVE_START).await;
@@ -907,6 +937,11 @@ async fn realtime_noise_owner_and_session() {
             assert!(app.sync().await.is_empty());
             h.live_stop();
             app.expect(LIVE_STOP).await;
+            // Ключ Companion не даёт доступ к обычному API.
+            app.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
+            assert!(app.recv().await.is_none());
+            assert!(!h.live_ready());
+            assert!(h.voice_subscribed());
         })
         .await;
 }

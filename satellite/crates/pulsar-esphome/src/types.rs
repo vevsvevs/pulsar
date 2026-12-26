@@ -480,6 +480,8 @@ pub enum ApiEvent {
         encrypted: bool,
         payload: String,
     },
+    /// Companion подтвердил подписку по отдельному защищённому соединению.
+    LiveReady(bool),
     VoiceEvent {
         event: VaEvent,
         data: HashMap<String, String>,
