@@ -892,7 +892,7 @@ async fn realtime_noise_owner_and_session() {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = listener.local_addr().unwrap().to_string();
             let mut provision = Writer::new();
-            provision.fixed32(1, entities::key::ACTION_REALTIME_BRIDGE, true);
+            provision.fixed32(1, super::entities::key::ACTION_REALTIME_BRIDGE, true);
             for arg in [
                 endpoint.as_str(),
                 "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
