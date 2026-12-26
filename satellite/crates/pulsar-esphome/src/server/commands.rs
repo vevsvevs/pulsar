@@ -399,12 +399,6 @@ impl Server {
                 _ => {}
             }
         }
-        if k == key::SELECT_REALTIME_WORD {
-            if self.cfg.realtime_words.contains(&s) {
-                self.emit(ApiEvent::Select(SelectId::RealtimeWord, s));
-            }
-            return;
-        }
         let (id, options, what): (_, _, fn(Language) -> &'static str) = match k {
             key::SELECT_ZIGBEE_MODE => (
                 SelectId::ZigbeeMode,
@@ -503,7 +497,7 @@ impl Server {
         }
         if k == key::ACTION_REALTIME_BRIDGE {
             // Адрес и отдельный секрет передаёт HA по уже аутентифицированному каналу.
-            if self.cfg.realtime_words.len() <= 1
+            if !self.cfg.realtime_bridge
                 || n_args != 2
                 || !bt_valid
                 || r.error()

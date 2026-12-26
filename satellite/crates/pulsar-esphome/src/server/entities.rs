@@ -63,7 +63,6 @@ pub(super) mod key {
     pub const EVENT_VOICE_COMMAND: u32 = 44;
     pub const SELECT_LANGUAGE: u32 = 45;
     pub const SELECT_THINKING_SOUND: u32 = 46;
-    pub const SELECT_REALTIME_WORD: u32 = 49;
     pub const ACTION_REALTIME_BRIDGE: u32 = 50;
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
     // 48..=53 и 55..=57 — бывшие сущности управления голосовыми профилями.
@@ -167,7 +166,6 @@ pub(super) struct Cache {
     speaker: StrState,
     music_viz: StrState,
     thinking_sound: StrState,
-    realtime_word: StrState,
     case_color: StrState,
     clock_music: StrState,
     clock_format: StrState,
@@ -213,7 +211,6 @@ impl Cache {
             speaker: StrState::default(),
             music_viz: StrState::default(),
             thinking_sound: StrState::default(),
-            realtime_word: StrState::default(),
             case_color: StrState::default(),
             clock_music: StrState::default(),
             clock_format: StrState::default(),
@@ -504,16 +501,6 @@ impl Server {
             &self.cfg.music_styles,
             cfg,
         ));
-        if !self.cfg.realtime_words.is_empty() {
-            out.push(select(
-                "realtime_wake_word",
-                key::SELECT_REALTIME_WORD,
-                "Realtime wake word",
-                "mdi:microphone",
-                &self.cfg.realtime_words,
-                cfg,
-            ));
-        }
         out.push(select(
             "thinking_sound",
             key::SELECT_THINKING_SOUND,
@@ -786,7 +773,7 @@ impl Server {
                 &[("action", SERVICE_ARG_STRING)],
             ));
         }
-        if self.cfg.realtime_words.len() > 1 {
+        if self.cfg.realtime_bridge {
             out.push(action(
                 "realtime_bridge",
                 key::ACTION_REALTIME_BRIDGE,
@@ -1039,14 +1026,6 @@ impl Server {
             |c| &c.music_viz,
             to,
         );
-        if !self.cfg.realtime_words.is_empty() {
-            self.send_cached_str(
-                msg::SELECT_STATE,
-                key::SELECT_REALTIME_WORD,
-                |c| &c.realtime_word,
-                to,
-            );
-        }
         self.send_cached_str(
             msg::SELECT_STATE,
             key::SELECT_THINKING_SOUND,
@@ -1254,9 +1233,6 @@ impl Server {
                 self.cache.clock_text = StrState { has: true, v };
             }
             Publish::Select(id, v) => {
-                if id == SelectId::RealtimeWord && self.cfg.realtime_words.is_empty() {
-                    return;
-                }
                 if matches!(
                     id,
                     SelectId::ClockFace | SelectId::ClockMusic | SelectId::ClockFormat
@@ -1278,7 +1254,6 @@ impl Server {
                     SelectId::ZigbeeMode => key::SELECT_ZIGBEE_MODE,
                     SelectId::MusicViz => key::SELECT_MUSIC_VIZ,
                     SelectId::ThinkingSound => key::SELECT_THINKING_SOUND,
-                    SelectId::RealtimeWord => key::SELECT_REALTIME_WORD,
                     SelectId::CaseColor => key::SELECT_CASE_COLOR,
                     SelectId::ClockMusic => key::SELECT_CLOCK_MUSIC,
                     SelectId::ClockFormat => key::SELECT_CLOCK_FORMAT,
@@ -1299,7 +1274,6 @@ impl Server {
                     SelectId::ZigbeeMode => &mut c.zigbee_mode,
                     SelectId::MusicViz => &mut c.music_viz,
                     SelectId::ThinkingSound => &mut c.thinking_sound,
-                    SelectId::RealtimeWord => &mut c.realtime_word,
                     SelectId::CaseColor => &mut c.case_color,
                     SelectId::ClockMusic => &mut c.clock_music,
                     SelectId::ClockFormat => &mut c.clock_format,

@@ -65,7 +65,6 @@ impl Controller {
                 if !self.api.live_ready() {
                     self.stop_realtime();
                 }
-                self.publish_realtime_word();
             }
             ApiEvent::VoiceEvent { event, data } => self.on_voice_event(event, &data),
             ApiEvent::Announce(req) => self.on_announce(req),
@@ -138,7 +137,6 @@ impl Controller {
         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
         api.publish_number(NumberId::AssistGain, self.st.assist_gain_db as f32);
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
-        self.publish_realtime_word();
         api.publish_select(SelectId::ThinkingSound, self.st.thinking_sound_label());
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
         api.publish_select(SelectId::ClockFormat, &self.st.clock_format);
@@ -378,16 +376,6 @@ impl Controller {
                 let _ = self.persist_now();
                 self.api.publish_select(id, pulsar_zigbee::role(role).label);
                 self.exit = Some(ExitReason::ZigbeeRoleChanged);
-            }
-            SelectId::RealtimeWord => {
-                let option =
-                    super::realtime::effective_word(self.api.live_ready(), &option).to_owned();
-                if self.st.realtime_word != option {
-                    self.stop_realtime();
-                    self.st.realtime_word = option;
-                    self.persist();
-                }
-                self.publish_realtime_word();
             }
             SelectId::ThinkingSound => {
                 if self.st.set_thinking_sound(&option) {

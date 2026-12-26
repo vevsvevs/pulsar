@@ -290,6 +290,36 @@ pub fn stt_stop(text: &str) -> bool {
     words.peek().is_some() && words.all(|w| matches!(w, "стоп" | "хватит" | "stop"))
 }
 
+/// Только точная команда в первой реплике, с необязательным обращением перед ней.
+/// При неготовом Companion текст остаётся обычным запросом Assist.
+pub(super) fn realtime_requested(ready: bool, first: bool, wake_phrase: &str, text: &str) -> bool {
+    if !ready || !first {
+        return false;
+    }
+    let text = text.to_lowercase();
+    let wake = wake_phrase.to_lowercase();
+    let sep = |c: char| {
+        c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || matches!(c, '«' | '»' | '\u{2010}'..='\u{2027}' | '‹' | '›')
+    };
+    let mut words = text.split(sep).filter(|w| !w.is_empty()).peekable();
+    words.next_if(|w| {
+        *w == wake.as_str()
+            || matches!(
+                *w,
+                "алиса" | "яндекс" | "alisa" | "alice" | "yandex" | "yasmina" | "ясмина"
+            )
+    });
+    let phrase = match words.next() {
+        Some("давай") => words.next() == Some("поговорим"),
+        Some("lets") => words.next() == Some("talk"),
+        Some("let") => words.next() == Some("s") && words.next() == Some("talk"),
+        _ => false,
+    };
+    phrase && words.next().is_none()
+}
+
 /// Окно после wake word, открывшего этот диалог (у диалога от кнопки, продолжения и HA окна нет).
 /// PROCESSING входит: HA может завершить короткую фразу «Алиса, громче» раньше подтверждения
 /// командного спотера.

@@ -159,13 +159,14 @@ On memory-constrained speakers, check the operation of two wake models under loa
 <details>
 <summary>Assist, microphones and conversation follow-up</summary>
 
+Live conversation: once [Companion](docs/realtime.md) connects, wake either Assist pipeline and say “Let’s talk” as the first request.
+
 | Entity | What it does |
 |---|---|
 | Assist satellite | Voice assistant: up to two active wake words with their respective Assist pipelines, timers, announcements (`assist_satellite.announce`), and conversation follow-up |
 | Sensor “Speaker” | The name from the last utterance or `unknown`. Use the integration, not a stored sensor value, for the current command |
 | Switch “Microphones” | On means the speaker listens; off means it does not (muted in HA or with the button). Previously named “Mute microphones” with the opposite polarity. Turning it off sets the HA mute; turning it on clears it if the button mute is not active. If muted only in HA, press the mute button twice: the first press sets the button mute; the second clears both mutes. See [Mini](#mini) and [Lite](#lite) for those models |
 | Number “Follow-up duration” | How long to wait for the next utterance when HA continues the conversation after a reply: 0–10 s, default 10; 0 disables follow-up listening |
-| Select “Realtime wake word” | Experimental live conversation. Select an active phrase after [Companion](docs/realtime.md) connects automatically. Other phrases use Assist. Off by default and while disconnected. A second active model uses extra RAM and CPU |
 | Number “Command start offset” | Keeps the beginning of a command spoken without pausing after the wake word («Алиса который час», “Alisa, what time is it?”). The request includes audio from the wake word detection point, adjusted by this offset in milliseconds: −100…200, default 0. If the transcript includes the tail of the wake word, increase it by 10–20; if the start of the command gets cut off, decrease it. Increasing it beyond the time the speaker takes to confirm the wake word (usually 150–250 ms) has no further effect: the request starts at confirmation. Persists across restarts. Replaces “Command right after wake word”; after updating, you can delete that switch if HA still shows it as unavailable |
 | Number “Microphone gain” | Gain applied before sending speech to Home Assistant: 0–40 dB, default 0 (no gain; recognition uses the same channel as stock firmware). Increase if your recognizer has trouble with quiet speech; too much gain clips audio and worsens recognition. Does not affect wake word detection. Persists across restarts |
 | Number “Assist response gain” | Volume of Assist replies relative to the speaker volume: −12 to +12 dB in 1 dB steps, default 0. Turning down the speaker also turns down the voice without changing the offset. Changes take effect during the current reply and persist across restarts. Peaks are softly limited when boosting. Does not affect cues, timers, announcements or music |

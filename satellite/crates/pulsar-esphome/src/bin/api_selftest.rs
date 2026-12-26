@@ -319,7 +319,7 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
         light_effects: strings(&["Rainbow", "Pulse"]),
         clock_faces: strings(&["None", "Smiley"]),
         music_styles: strings(&["Off", "All styles", "Spectrum"]),
-        realtime_words: Vec::new(),
+        realtime_bridge: false,
         thinking_sounds: strings(&["Off", "Wood", "Drop"]),
         case_colors: strings(&["None", "blue"]),
         clock_music_styles: strings(&["Off", "Levels"]),

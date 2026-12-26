@@ -426,14 +426,8 @@ impl Controller {
                 (None, None)
             }
         };
-        let realtime_words: Vec<_> = std::iter::once("Off".to_owned())
-            .chain(wake_names.iter().map(|id| logic::wake_word_phrase(id).to_owned()))
-            .collect();
-        if !realtime_words.contains(&st.realtime_word) {
-            st.realtime_word = "Off".into();
-        }
         let cfg = ApiConfig {
-            realtime_words,
+            realtime_bridge: true,
             wake_words: wake_names.into_iter().map(wake_word_info).collect(),
             active_wake_words: Vec::new(),
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),

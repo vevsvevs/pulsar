@@ -417,15 +417,15 @@ impl Controller {
     /// AnnounceFinished owed for the answer belongs to the lost client: the next one could be
     /// waiting for an announcement, which that message would end.
     pub(super) fn voice_link_lost(&mut self) {
-        if self.live.is_some() {
-            return;
-        }
         self.run.reset();
         self.followup = logic::Followup::default();
         self.tts_report_owed = false;
         self.identity_reset(true);
         self.cancel_enrollment(false);
         self.discard_question();
+        if self.live.is_some() {
+            return;
+        }
         if matches!(self.phase, Phase::Listening | Phase::Processing) {
             self.finish_interaction();
         }
@@ -459,8 +459,7 @@ impl Controller {
             return;
         }
         self.interrupt_thinking_cue();
-        let voice = self.api.voice_subscribed()
-            || self.is_realtime_word(logic::wake_word_phrase(model));
+        let voice = self.api.voice_subscribed();
         self.bt_voice_until_ms = 0;
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
         self.commands_blocked_until_ms = 0;
@@ -504,17 +503,6 @@ impl Controller {
             if self.phase == Phase::Speaking || self.announcing {
                 self.interrupt_speech(); // barge-in: cut the answer short
             }
-            let phrase = match &start {
-                PipelineStart::WakeWord(phrase) | PipelineStart::Arbitrated(phrase) => phrase.as_str(),
-                _ => "",
-            };
-            if self.is_realtime_word(phrase) {
-                // Завершить предыдущий run и отчитаться HA до начала отдельного сеанса.
-                self.finish_interaction();
-                self.run.reset();
-                self.start_realtime(preroll);
-                return;
-            }
             self.start_pipeline(start, preroll);
         }
         self.open_bluetooth_voice_window();
@@ -529,8 +517,7 @@ impl Controller {
     pub(super) fn arbitration_done(&mut self, won: bool, best: &Claim, peers: usize) {
         self.arbitrating = false;
         self.arb_claim = None;
-        let voice = std::mem::take(&mut self.arb_captures_voice)
-            && (self.api.voice_subscribed() || self.is_realtime_word(&self.arb_phrase));
+        let voice = std::mem::take(&mut self.arb_captures_voice) && self.api.voice_subscribed();
         let audio = std::mem::take(&mut self.arb_audio);
         let command = std::mem::take(&mut self.arb_command);
         if !won {
@@ -719,6 +706,24 @@ impl Controller {
         self.update_ui();
     }
 
+    fn handoff_realtime(&mut self) {
+        let phrase = self.dialog_wake_phrase.clone();
+        self.interrupt_speech();
+        self.stop_thinking_sound();
+        // Запрос остановки обычного Assist ставится в очередь раньше LiveStart.
+        // RunBinding сохраняем до RUN_END на случай запоздалых событий HA.
+        if !self.stop_sent {
+            self.api.voice_request_stop();
+            self.stop_sent = true;
+        }
+        self.run.awaiting_run_start = false;
+        self.send_tts_report(false);
+        self.tts_url.clear();
+        self.tts_played = false;
+        self.followup = logic::Followup::default();
+        self.start_realtime(phrase);
+    }
+
     fn stop_streaming(&mut self) {
         self.timers.cancel(Tk::FollowupWait);
         // A wake word heard meanwhile keeps its audio.
@@ -730,6 +735,12 @@ impl Controller {
 
     pub(super) fn on_voice_event(&mut self, ev: VaEvent, data: &HashMap<String, String>) {
         if self.live.is_some() {
+            // Отменённый run ещё может прислать TTS_START и RUN_END.
+            // Отчитываемся HA, но не запускаем его ответ поверх живого диалога.
+            if self.run.accept(ev) && ev == VaEvent::TtsStart {
+                self.tts_report_owed = true;
+                self.send_tts_report(false);
+            }
             return;
         }
         let get = |k: &str| data.get(k).map_or("", String::as_str);
@@ -786,6 +797,20 @@ impl Controller {
                 self.timers.cancel(Tk::FollowupWait);
             }
             VaEvent::SttVadEnd | VaEvent::SttEnd => {
+                if ev == VaEvent::SttEnd
+                    && self.run.run_active
+                    && matches!(self.phase, Phase::Listening | Phase::Processing)
+                    && !self.mic_muted()
+                    && !self.timer_ringing
+                    && logic::realtime_requested(
+                        self.api.live_ready(),
+                        self.wake_dialog,
+                        &self.dialog_wake_phrase,
+                        get("text"),
+                    )
+                {
+                    return self.handoff_realtime();
+                }
                 if ev == VaEvent::SttEnd
                     && matches!(self.phase, Phase::Listening | Phase::Processing)
                     && logic::stt_stop(get("text"))

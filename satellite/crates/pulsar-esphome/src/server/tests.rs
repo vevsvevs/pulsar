@@ -872,7 +872,7 @@ async fn realtime_noise_owner_and_session() {
             let listener = bind(0).unwrap();
             let port = listener.port();
             let mut cfg = config(Some(path));
-            cfg.realtime_words = vec!["Off".into(), "Яндекс".into()];
+            cfg.realtime_bridge = true;
             let s = spawn(identity(), cfg, listener);
             let h = ApiHandle {
                 cmds: s.cmds,
@@ -885,6 +885,23 @@ async fn realtime_noise_owner_and_session() {
             ha.subscribe_voice(true).await;
             ha.sync().await;
             assert!(!h.live_ready());
+            ha.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
+            let mut found_bridge = false;
+            loop {
+                let (kind, body) = ha.recv().await.unwrap();
+                if kind == msg::LIST_DONE {
+                    break;
+                }
+                if kind == msg::LIST_SELECT {
+                    assert_ne!(field(&body, 1).unwrap().str(), "realtime_wake_word");
+                }
+                if kind == msg::LIST_SERVICES
+                    && field(&body, 1).unwrap().str() == "realtime_bridge"
+                {
+                    found_bridge = true;
+                }
+            }
+            assert!(found_bridge);
             ha.send(LIVE_SUBSCRIBE, &Writer::new()).await;
             let ack = ha.expect(LIVE_SUBSCRIBE).await;
             assert_eq!(field(&ack, 1).unwrap().u32(), 0);
@@ -920,7 +937,13 @@ async fn realtime_noise_owner_and_session() {
             assert!(h.live_ready());
             assert!(h.voice_subscribed());
 
+            h.voice_request_start("Яндекс");
+            let request = ha.expect(msg::VA_REQUEST).await;
+            assert!(field(&request, 1).unwrap().boolean());
+            assert_eq!(field(&request, 5).unwrap().str(), "Яндекс");
+            h.voice_request_stop();
             let mut rx = h.live_start("Яндекс".into());
+            assert!(ha.expect(msg::VA_REQUEST).await.is_empty());
             let start = app.expect(LIVE_START).await;
             let id = field(&start, 1).unwrap().u32();
             assert_ne!(id, 0);
@@ -928,6 +951,7 @@ async fn realtime_noise_owner_and_session() {
             h.live_audio(vec![1, -1]);
             let audio = app.expect(LIVE_AUDIO).await;
             assert_eq!(field(&audio, 2).unwrap().data, &[1, 0, 255, 255]);
+            assert!(ha.sync().await.is_empty());
             let reply = |session, data: &[u8]| {
                 let mut w = Writer::new();
                 w.u32(1, session, false);

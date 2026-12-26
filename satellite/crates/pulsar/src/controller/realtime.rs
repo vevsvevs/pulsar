@@ -32,33 +32,14 @@ pub(super) async fn finished(session: &mut Option<Session>) -> bool {
     }
 }
 
-pub(super) fn effective_word(ready: bool, word: &str) -> &str {
-    if ready { word } else { "Off" }
-}
-
 impl Controller {
-    pub(super) fn is_realtime_word(&self, phrase: &str) -> bool {
-        let word = effective_word(self.api.live_ready(), &self.st.realtime_word);
-        word != "Off" && word == phrase
-    }
-
-    pub(super) fn publish_realtime_word(&self) {
-        self.api.publish_select(
-            pulsar_esphome::SelectId::RealtimeWord,
-            effective_word(self.api.live_ready(), &self.st.realtime_word),
-        );
-    }
-
     pub(super) fn stop_realtime(&mut self) {
         if self.live.is_some() {
             self.finish_interaction();
         }
     }
 
-    pub(super) fn start_realtime(&mut self, preroll: Vec<i16>) {
-        if !self.api.live_ready() {
-            return;
-        }
+    pub(super) fn start_realtime(&mut self, wake_phrase: String) {
         self.cancel_arbitration();
         self.stop_thinking_sound();
         self.timers.cancel(Tk::FollowupWait);
@@ -68,10 +49,12 @@ impl Controller {
         self.wake_dialog = false;
         self.phase = Phase::Listening;
         self.listen_started_ms = pulsar_core::now_ms();
-        let rx = self.api.live_start(self.st.realtime_word.clone());
-        for block in preroll.chunks(512) {
-            self.api.live_audio(block.to_vec());
-        }
+        // Начинаем новый поток после STT-команды, без её пре-ролла.
+        // Смена поколения сбрасывает оставшиеся в очереди аудио и команды старого Assist.
+        self.mic.set_streaming(false);
+        self.mic.set_detection(false);
+        self.update_detection();
+        let rx = self.api.live_start(wake_phrase);
         let (gain, level) = watch::channel(0.0);
         let model = self.model;
         let (mut done, task) = tokio::sync::oneshot::channel();
@@ -191,11 +174,4 @@ async fn run(
             },
         }
     }
-}
-
-#[test]
-fn realtime_requires_companion() {
-    assert_eq!(effective_word(false, "Алиса"), "Off");
-    assert_eq!(effective_word(true, "Алиса"), "Алиса");
-    assert_eq!(effective_word(true, "Off"), "Off");
 }

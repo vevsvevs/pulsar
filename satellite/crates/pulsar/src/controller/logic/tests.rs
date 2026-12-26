@@ -251,6 +251,32 @@ fn bluetooth_voice_window_is_single_use_and_separate_from_ha_dialog() {
 }
 
 #[test]
+fn realtime_trigger_is_exact_and_requires_companion() {
+    for text in [
+        "Давай поговорим!",
+        "Алиса, давай поговорим.",
+        "Яндекс, давай поговорим",
+        "Yasmina, let's talk",
+        "Let’s talk!",
+        "lets talk",
+    ] {
+        assert!(realtime_requested(true, true, "Алиса", text), "{text:?}");
+        assert!(!realtime_requested(false, true, "Алиса", text), "{text:?}");
+        assert!(!realtime_requested(true, false, "Алиса", text), "{text:?}");
+    }
+    for text in [
+        "",
+        "Давай поговорим о погоде",
+        "Не давай поговорим",
+        "Повтори: давай поговорим",
+        "let's talk about music",
+        "Алиса, стоп",
+    ] {
+        assert!(!realtime_requested(true, true, "Алиса", text), "{text:?}");
+    }
+}
+
+#[test]
 fn stt_stop_words() {
     for text in [
         "стоп",
