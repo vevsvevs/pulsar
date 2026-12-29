@@ -68,6 +68,11 @@ pub(super) struct Question {
 }
 
 impl Question {
+    fn is_plain_dialog(&self, dialog: u64) -> bool {
+        self.kind == QuestionKind::Plain
+            && matches!(self.phase, QuestionPhase::Listening(id) if id == dialog)
+    }
+
     fn valid_token(token: &str) -> bool {
         token.len() == 32
             && token
@@ -265,6 +270,18 @@ impl Controller {
     // Запись уже инвалидирована. Чужой вопрос и чужое воспроизведение не трогаем.
     pub(super) fn stop_recording_question(&mut self) {
         if self.question.as_ref().is_some_and(|q| q.kind.is_sample()) {
+            self.discard_question();
+        }
+    }
+
+    fn cancel_question_by_user(&mut self) {
+        if self
+            .question
+            .as_ref()
+            .is_some_and(|q| q.is_plain_dialog(self.dialog))
+        {
+            self.cancel_dialog();
+        } else {
             self.discard_question();
         }
     }
@@ -768,6 +785,9 @@ impl Controller {
                 self.timers.cancel(Tk::FollowupWait);
             }
             VaEvent::SttVadEnd | VaEvent::SttEnd => {
+                if ev == VaEvent::SttEnd {
+                    self.followup.record_transcript(get("text"));
+                }
                 if ev == VaEvent::SttEnd
                     && matches!(self.phase, Phase::Listening | Phase::Processing)
                     && logic::stt_stop(get("text"))
@@ -1084,6 +1104,9 @@ impl Controller {
         if self.verification_question() {
             return self.cancel_verification();
         }
+        if matches!(failure, DialogFailure::NoProgress) && self.followup.want_timeout_cue() {
+            self.play_no_reply_cue();
+        }
         self.error_shown = true;
         self.show_ui(UiState::Error);
         self.finish_interaction();
@@ -1152,9 +1175,8 @@ impl Controller {
         }
     }
 
-    /// Отменяет диалог LISTENING / PROCESSING: короткое нажатие кнопки действия, «стоп» спотера
-    /// вне окна wake word и стоп-слова из текста STT. Объявление, играющее поверх диалога,
-    /// обрывается вместе с ним.
+    /// Явная отмена активного диалога, в том числе во время ответа. Сигнал ставим
+    /// до сброса настроек диалога, пока музыка ещё приглушена.
     fn cancel_dialog(&mut self) {
         self.interrupt_speech();
         self.play_closing_earcon(format!("{SOUNDS}{}", self.model.cancel_sound));
@@ -1172,17 +1194,17 @@ impl Controller {
             return;
         }
         if self.question_busy() || self.verification.is_some() {
-            return self.discard_question();
+            return self.cancel_question_by_user();
         }
         if self.sendspin_pairing_prompt
             && let Some(ss) = &self.sendspin
         {
             return ss.confirm_pairing_window();
         }
-        if matches!(self.phase, Phase::Listening | Phase::Processing) {
+        if self.phase != Phase::Idle {
             return self.cancel_dialog();
         }
-        if self.phase == Phase::Speaking || self.announcing {
+        if self.announcing {
             self.interrupt_speech();
             return self.finish_interaction();
         }
@@ -1457,7 +1479,7 @@ impl Controller {
         if matches!(command, Some(VoiceCommand::Stop))
             && (self.question_busy() || self.verification.is_some())
         {
-            return self.discard_question();
+            return self.cancel_question_by_user();
         }
         let now = now_ms();
         if command.is_none() && self.bt.is_none() {
@@ -1527,10 +1549,9 @@ impl Controller {
         } else {
             info!("{}", messages::command(language(), word));
         }
-        // Слово в окне самого диалога сначала завершает диалог; удержанное через арбитраж в
-        // SPEAKING / IDLE оставляет ответ играть. Слово, распознанное уже после barge-in, отменяет
-        // новый диалог; см. docs/voice.md, «Командный спотер».
-        if after_wake {
+        // Для «стоп» сохраняем фазу до выбора между отменой диалога и паузой музыки.
+        // см. docs/voice.md, «Командный спотер».
+        if after_wake && c != VoiceCommand::Stop {
             self.finish_interaction();
         }
         if let Some(action) = bluetooth_action
@@ -1541,7 +1562,7 @@ impl Controller {
         }
         match c {
             VoiceCommand::Bluetooth(on) => self.set_bluetooth(on),
-            VoiceCommand::Stop => self.stop_word(in_dialog),
+            VoiceCommand::Stop => self.stop_word(after_wake),
             VoiceCommand::Pause => {
                 if self.music_pause() {
                     self.clock.play(ClockShot::Pause);
@@ -1570,20 +1591,29 @@ impl Controller {
     }
 
     /// «стоп» / «хватит» от спотера.
-    fn stop_word(&mut self, in_dialog: bool) {
-        if self.timer_ringing {
-            self.stop_timer_ring();
-        } else if in_dialog {
-            self.cancel_dialog();
-        } else if self.phase == Phase::Speaking {
-            self.interrupt_speech();
-            self.finish_interaction();
-        } else if self.announcing {
-            // A dialog listening meanwhile goes on.
-            self.interrupt_speech();
-            self.update_duck();
-            self.update_ui();
-        } else if self.music_pause() {
+    fn stop_word(&mut self, after_wake: bool) {
+        use logic::StopAction;
+        let stop = logic::stop_action(self.phase, after_wake, self.announcing, self.timer_ringing);
+        let pause = match stop {
+            StopAction::Ring => {
+                if after_wake {
+                    self.finish_interaction();
+                }
+                return self.stop_timer_ring();
+            }
+            StopAction::Dialog { pause_music } => {
+                self.cancel_dialog();
+                pause_music
+            }
+            StopAction::Announcement => {
+                self.interrupt_speech();
+                self.update_duck();
+                self.update_ui();
+                false
+            }
+            StopAction::Music => true,
+        };
+        if pause && self.music_pause() {
             // «стоп» = пауза, как в стоке; см. docs/voice.md, «Командный спотер».
             self.clock.play(ClockShot::Pause);
         }
@@ -1593,6 +1623,29 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_current_plain_question_uses_dialog_cancellation() {
+        let mut q = Question {
+            client: 42,
+            token: String::new(),
+            phase: QuestionPhase::Armed(Instant::now()),
+            kind: QuestionKind::Plain,
+        };
+        assert!(!q.is_plain_dialog(7));
+        q.phase = QuestionPhase::Playing {
+            seq: 1,
+            route: AnnounceRoute::default(),
+        };
+        assert!(!q.is_plain_dialog(7));
+        q.phase = QuestionPhase::Listening(7);
+        assert!(q.is_plain_dialog(7));
+        assert!(!q.is_plain_dialog(8));
+        for kind in [QuestionKind::Sample(11, 1), QuestionKind::Verification] {
+            q.kind = kind;
+            assert!(!q.is_plain_dialog(7));
+        }
+    }
 
     #[test]
     fn question_playback_consumes_only_its_own_token_and_completion() {

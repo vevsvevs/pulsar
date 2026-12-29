@@ -299,6 +299,33 @@ pub fn after_wake(phase: Phase, wake_dialog: bool, now: i64, listen_started_ms: 
         && now - listen_started_ms < COMMAND_AFTER_WAKE_MS
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopAction {
+    Ring,
+    Dialog { pause_music: bool },
+    Announcement,
+    Music,
+}
+
+/// Окно после wake word влияет на паузу музыки. Отмена самого диалога звучит и в этом окне.
+pub(super) fn stop_action(
+    phase: Phase,
+    after_wake: bool,
+    announcing: bool,
+    ringing: bool,
+) -> StopAction {
+    if ringing {
+        return StopAction::Ring;
+    }
+    match phase {
+        Phase::Idle if announcing => StopAction::Announcement,
+        Phase::Idle => StopAction::Music,
+        _ => StopAction::Dialog {
+            pause_music: after_wake && !announcing,
+        },
+    }
+}
+
 /// Первое слово расходует окно Bluetooth. Для слов Assist даже окно Bluetooth без Assist
 /// считается wake: иначе «Алиса, продолжи» могло бы стать отдельной локальной командой.
 pub(super) fn command_wake(
@@ -562,7 +589,7 @@ pub struct Followup {
     requested: bool,
     /// В run была ошибка.
     failed: bool,
-    /// Последняя ошибка run — STT не вернул текст, даже если VAD обнаружил речь.
+    /// Распознавание закончилось без речи или текста. Результат STT уточняет решение VAD.
     no_text: bool,
     /// В этом run пришёл STT_VAD_START.
     vad_seen: bool,
@@ -594,6 +621,11 @@ impl Followup {
                 self.vad_seen = true;
                 self.awaiting_speech = false;
             }
+            // При таймауте HA может прислать STT_VAD_END без начала речи. У распознавателя
+            // со своим VAD так выглядит и обычная реплика до получения текста.
+            // см. docs/voice.md, «Голосовой ассистент HA (ESPHome)»
+            VaEvent::SttVadEnd if !self.failed => self.no_text = !self.vad_seen,
+            VaEvent::IntentStart if !self.failed => self.no_text = false,
             _ => {}
         }
     }
@@ -625,6 +657,17 @@ impl Followup {
 
     pub fn record_error(&mut self, code: &str) {
         self.no_text = code == "stt-no-text-recognized";
+    }
+
+    pub fn record_transcript(&mut self, text: &str) {
+        if !self.failed {
+            self.no_text = text.trim().is_empty();
+        }
+    }
+
+    /// После ошибки или дублирующей активации не добавляем второй сигнал по таймауту.
+    pub fn want_timeout_cue(&self) -> bool {
+        !self.failed || self.no_text
     }
 
     pub fn ended_without_text(&self) -> bool {
