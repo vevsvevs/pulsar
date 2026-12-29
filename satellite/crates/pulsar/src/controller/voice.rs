@@ -1625,29 +1625,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_current_plain_question_uses_dialog_cancellation() {
-        let mut q = Question {
-            client: 42,
-            token: String::new(),
-            phase: QuestionPhase::Armed(Instant::now()),
-            kind: QuestionKind::Plain,
-        };
-        assert!(!q.is_plain_dialog(7));
-        q.phase = QuestionPhase::Playing {
-            seq: 1,
-            route: AnnounceRoute::default(),
-        };
-        assert!(!q.is_plain_dialog(7));
-        q.phase = QuestionPhase::Listening(7);
-        assert!(q.is_plain_dialog(7));
-        assert!(!q.is_plain_dialog(8));
-        for kind in [QuestionKind::Sample(11, 1), QuestionKind::Verification] {
-            q.kind = kind;
-            assert!(!q.is_plain_dialog(7));
-        }
-    }
-
-    #[test]
     fn question_playback_consumes_only_its_own_token_and_completion() {
         let now = Instant::now();
         let route = AnnounceRoute::default();
@@ -1674,6 +1651,29 @@ mod tests {
         assert!(Question::take_playing(&mut q, 1).is_none());
         let new = Question::take_playing(&mut q, 2).unwrap();
         assert_eq!(new.kind, QuestionKind::Sample(11, 2));
+    }
+
+    #[test]
+    fn only_a_current_plain_question_uses_dialog_cancellation() {
+        let mut q = Question {
+            client: 42,
+            token: String::new(),
+            phase: QuestionPhase::Armed(Instant::now()),
+            kind: QuestionKind::Plain,
+        };
+        assert!(!q.is_plain_dialog(7));
+        q.phase = QuestionPhase::Playing {
+            seq: 1,
+            route: AnnounceRoute::default(),
+        };
+        assert!(!q.is_plain_dialog(7));
+        q.phase = QuestionPhase::Listening(7);
+        assert!(q.is_plain_dialog(7));
+        assert!(!q.is_plain_dialog(8));
+        for kind in [QuestionKind::Sample(11, 1), QuestionKind::Verification] {
+            q.kind = kind;
+            assert!(!q.is_plain_dialog(7));
+        }
     }
 
     #[test]
