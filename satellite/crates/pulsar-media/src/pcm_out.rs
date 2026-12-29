@@ -288,9 +288,12 @@ impl Output {
         self.item = None;
     }
 
-    /// Channel gain 0..1, applied to what is written from now on.
+    /// Усиление применяется со следующей записи и может превышать единицу для речи.
     pub(crate) fn set_gain(&self, gain: f64) {
-        #[allow(clippy::cast_possible_truncation, reason = "a gain 0..1")]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "коэффициент усиления канала"
+        )]
         self.gain.store((gain as f32).to_bits(), Ordering::Relaxed);
     }
 

@@ -136,6 +136,8 @@ impl Controller {
         );
         api.publish_number(NumberId::MicGain, self.st.mic_gain_db as f32);
         api.publish_number(NumberId::AssistGain, self.st.assist_gain_db as f32);
+        api.publish_number(NumberId::AssistGain2, self.st.assist_gain_2_db as f32);
+        api.publish_number(NumberId::WhisperGain, self.st.whisper_gain_db as f32);
         api.publish_select(SelectId::MusicViz, &self.st.music_viz);
         api.publish_select(SelectId::ThinkingSound, self.st.thinking_sound_label());
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
@@ -306,12 +308,27 @@ impl Controller {
                 self.mic.set_mic_gain(db);
                 self.api.publish_number(id, db as f32);
             }
-            NumberId::AssistGain => {
+            NumberId::AssistGain | NumberId::AssistGain2 => {
                 let Some(db) = pulsar_esphome::assist_gain_db(value) else {
                     return;
                 };
-                self.st.assist_gain_db = db;
-                self.player.set_assist_gain_db(db);
+                let second = id == NumberId::AssistGain2;
+                if second {
+                    self.st.assist_gain_2_db = db;
+                } else {
+                    self.st.assist_gain_db = db;
+                }
+                if second == self.activation.second {
+                    self.update_assist_gain();
+                }
+                self.api.publish_number(id, db as f32);
+            }
+            NumberId::WhisperGain => {
+                let Some(db) = pulsar_esphome::whisper_gain_db(value) else {
+                    return;
+                };
+                self.st.whisper_gain_db = db;
+                self.mic.set_whisper_detection(db != 0);
                 self.api.publish_number(id, db as f32);
             }
         }
@@ -493,6 +510,11 @@ impl Controller {
                 .set_active_wake_words(Some(request), Vec::new(), None);
             return;
         }
+        // HA меняет селектор до подтверждения загрузки моделей.
+        self.followup.on_wake_config(
+            (&self.active_wake_word, &self.active_second_wake_word),
+            (&id, second.as_deref().unwrap_or("")),
+        );
         info!("{}", messages::wake_requested(language(), &id));
         let req = self
             .mic
@@ -512,7 +534,13 @@ impl Controller {
             warn!("{}", messages::wake_model_failed(language(), &id));
         }
         let (request, changed) = self.wake_switch.report(&mut self.st, req, &id, ok);
+        // Модели могли смениться уже после начала новой реплики во время загрузки.
+        self.followup.on_wake_config(
+            (&self.active_wake_word, &self.active_second_wake_word),
+            (&id, &second),
+        );
         self.active_wake_word.clone_from(&id);
+        self.active_second_wake_word.clone_from(&second);
         let second_changed = req.is_some() && ok && self.st.second_wake_word != second;
         if second_changed {
             self.st.second_wake_word.clone_from(&second);

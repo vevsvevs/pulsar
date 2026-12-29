@@ -156,10 +156,16 @@ the [model](#model-specific-notes).
 
 On memory-constrained speakers, check the operation of two wake models under load. Keep only one active wake word if a second is unnecessary.
 
+If you clear the first wake word and select it again, Home Assistant may send the words in
+reverse order. The volume controls then switch places, and a follow-up may go to the other
+assistant. The Pulsar integration automatically matches the order of two distinct wake words
+to your Assist settings. Without it, clear the second wake word, wait for the list to update,
+and select that word again in the second slot.
+
 <details>
 <summary>Assist, microphones and conversation follow-up</summary>
 
-Live conversation: once [Companion](docs/realtime.md) connects, wake either Assist pipeline and say “Let’s talk” as the first request.
+Live conversation: once [Companion](docs/realtime.md) connects, wake either Assist pipeline and say “Let’s talk” as the first request. Live conversation keeps the selected assistant’s reply volume and any whisper adjustment. Saying “стоп” ends the conversation with a cancellation tone. The session ends automatically after five minutes, with a tone if “Wake sound” is on.
 
 | Entity | What it does |
 |---|---|
@@ -169,14 +175,15 @@ Live conversation: once [Companion](docs/realtime.md) connects, wake either Assi
 | Number “Follow-up duration” | How long to wait for the next utterance when HA continues the conversation after a reply: 0–10 s, default 10; 0 disables follow-up listening |
 | Number “Command start offset” | Keeps the beginning of a command spoken without pausing after the wake word («Алиса который час», “Alisa, what time is it?”). The request includes audio from the wake word detection point, adjusted by this offset in milliseconds: −100…200, default 0. If the transcript includes the tail of the wake word, increase it by 10–20; if the start of the command gets cut off, decrease it. Increasing it beyond the time the speaker takes to confirm the wake word (usually 150–250 ms) has no further effect: the request starts at confirmation. Persists across restarts. Replaces “Command right after wake word”; after updating, you can delete that switch if HA still shows it as unavailable |
 | Number “Microphone gain” | Gain applied before sending speech to Home Assistant: 0–40 dB, default 0 (no gain; recognition uses the same channel as stock firmware). Increase if your recognizer has trouble with quiet speech; too much gain clips audio and worsens recognition. Does not affect wake word detection. Persists across restarts |
-| Number “Assist response gain” | Volume of Assist replies relative to the speaker volume: −12 to +12 dB in 1 dB steps, default 0. Turning down the speaker also turns down the voice without changing the offset. Changes take effect during the current reply and persist across restarts. Peaks are softly limited when boosting. Does not affect cues, timers, announcements or music |
+| Number “Assist 1 response gain” / “Assist 2 response gain” | Independent reply volume for the first and second Assist relative to the speaker volume (follow-ups retain the assistant, button or HA starts use the first): −12 to +12 dB in 1 dB steps, default 0. Turning down the speaker also turns down the voice without changing the offset. Changes take effect during the current reply and persist across restarts. Peaks are softly limited when boosting. Does not affect cues, timers, announcements or music |
+| Number “Assist whisper gain” | Whisper the wake word to lower the volume of Assist replies and cues for the whole conversation, including follow-ups. Range −20 to 0 dB in 1 dB steps. The default of 0 dB disables whisper detection. For speech, this adds to the selected assistant’s response gain, e.g. +6 and −18 give −12 dB. Music ducks as usual. Timers and announcements keep their volume. The setting persists across restarts and applies from the next activation. Background noise can affect detection. If the detector cannot locate the end of the wake word, volume stays at its usual level |
 | Switch “Voice indication” | Show listening, processing, and replying on the ring (or panel) and clock. Errors and timer alarms are always indicated |
-| Switch “Wake sound” | On by default. Plays a sound when listening begins after a wake word, action button, conversation follow-up, or HA announcement with `start_conversation`. An empty transcript or follow-up timeout plays the cancellation sound without interrupting an announcement, reply, timer alarm, or end sound already playing. This switch does not affect the sound for explicit cancellation. If both this and “Voice indication” are off, the speaker starts listening without a sound or visual indication |
-| Select “Thinking sound” | While Assist prepares a reply, a quiet cue plays after 3 seconds and every 3 seconds thereafter. Choose Triplet, Knock, Bamboo, Radar, Pixel or Rise. Default: `Off`. Outside a conversation, changing the sound plays a single preview and lowers music volume briefly. The speaker skips both previews and scheduled cues when muted or while playing an announcement, timer alarm or end sound. `Off` stops the cue immediately; enabling it takes effect on the next request |
+| Switch “Wake sound” | On by default. Plays a sound when listening begins after a wake word, action button, conversation follow-up, or HA announcement with `start_conversation`. The speaker plays the cancellation sound if the transcript is empty, the listening window expires without speech, or the wait for HA events times out. This sound does not interrupt an announcement, reply, timer alarm, or end sound already playing. Canceling a conversation with «стоп», «хватит», or the action button plays the sound even with “Wake sound” off, including immediately after activation and during a reply. If both this and “Voice indication” are off, the speaker starts listening without a sound or visual indication |
+| Select “Thinking sound” | A quiet cue plays 3 seconds after the speaker starts waiting for a reply, even if speech recognition is still in progress. It repeats every 3 seconds. Choose Triplet, Knock, Bamboo, Radar, Pixel or Rise. Default: `Off`. Outside a conversation, changing the sound plays a single preview and lowers music volume briefly. The speaker skips both previews and scheduled cues when muted or while playing an announcement, timer alarm or end sound. `Off` stops the cue immediately; enabling it takes effect on the next request |
 | Binary sensor “Hardware mic mute” | Hardware microphone lockout (absent on Mini and Lite). While the switch position is unknown, the microphones are blocked and the sensor is on; the saved HA mute setting is unchanged |
 | Switch “Nearest station answers” | Let the nearest speaker answer (on by default); see [Multiple speakers](#multiple-speakers) |
 
-“Follow-up duration” persists across restarts. Timing starts when HA begins listening for a follow-up. Once you start speaking, the wait ends and your utterance is not cut off. If no one speaks, the conversation ends without an error on the ring. The time limit applies when HA detects the start of speech; with a recognizer that detects the end itself (such as HA Cloud STT v2 from Labs), the setting only enables or disables follow-up. Setting it to 0 also closes an active follow-up window.
+“Follow-up duration” persists across restarts. Timing starts when HA begins listening for a follow-up. Once you start speaking, the wait ends and your utterance is not cut off. If no one speaks, the conversation ends without an error on the ring. The time limit applies when HA detects the start of speech; with a recognizer that detects the end itself (such as HA Cloud STT v2 from Labs), the setting only enables or disables follow-up. Setting it to 0 also closes an active follow-up window. When wake words change, the current reply plays to the end, but the next utterance needs a new activation.
 
 </details>
 
@@ -636,7 +643,7 @@ If startup is not yet confirmed after `enable`, check `ctl.sh status` and `ctl.s
 
 The log is in `/tmp` (cleared at reboot) and rotates at 1 MB. Changing “Language” affects new messages; old logs are not rewritten, and `ctl.sh log` shows the original log. In automations, match the `error:` prefix for Bluetooth and Zigbee errors rather than the translated explanation after it.
 
-Settings (volume, light, clock, wake word, time zone, automatic updates, and language) live in `/data/pulsar/state.conf`. Rolling back to `.prev` preserves the speaker volume. Versions without “Assist response gain” play replies without the offset and may discard it when saving settings.
+Settings (volume, light, clock, wake word, time zone, automatic updates, and language) live in `/data/pulsar/state.conf`. Rolling back to `.prev` preserves the speaker volume. Versions without “Assist response gain” play replies without the offset and may discard it when saving settings. Versions without dual wake word support may discard the second wake word and second Assist gain. Back up `state.conf` before rolling back and check these settings after returning to the newer version.
 
 </details>
 

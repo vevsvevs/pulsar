@@ -862,6 +862,42 @@ async fn noise_provisioning_and_key_change() {
         .await;
 }
 
+#[test]
+fn realtime_short_packets_preserve_turns_and_drop_interrupted_tail() {
+    let (audio, mut rx) = tokio::sync::mpsc::channel(64);
+    let (interrupt, _ctl) = tokio::sync::watch::channel(0);
+    let mut down = LiveDown {
+        audio,
+        interrupt,
+        partial: Vec::new(),
+        input_closed: false,
+    };
+    assert!(down.push(&[9; 100]));
+    assert!(down.push(&[]));
+    // 400 мс звука по 4 мс укладываются в очередь даже без чтения во время вывода.
+    let mut expected = Vec::new();
+    for n in 0..100 {
+        let packet = [n; 768];
+        expected.extend_from_slice(&packet);
+        assert!(down.push(&packet));
+    }
+    assert!(down.push(&[1]));
+    assert!(down.push(&[3; 4]));
+    assert!(down.push(&[4; LIVE_PACKET]));
+    assert!(down.push(&[2]));
+    assert!(down.input_closed);
+    for chunk in expected.chunks(LIVE_PACKET) {
+        assert_eq!(rx.try_recv().unwrap(), (1, chunk.to_vec()));
+    }
+    assert_eq!(rx.try_recv().unwrap(), (1, vec![1]));
+    let mut full = vec![4; LIVE_PACKET];
+    full[..4].fill(3);
+    assert_eq!(rx.try_recv().unwrap(), (1, full));
+    assert_eq!(rx.try_recv().unwrap(), (1, vec![4; 4]));
+    assert_eq!(rx.try_recv().unwrap(), (1, vec![2]));
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn realtime_noise_owner_and_session() {
     let dir = TmpDir::new("live");

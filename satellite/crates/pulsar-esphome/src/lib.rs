@@ -59,7 +59,9 @@ impl ApiHandle {
     }
 
     pub fn live_start(&self, word: String) -> LiveInput {
-        let (tx, audio) = tokio::sync::mpsc::channel(16);
+        // Во время вывода хвоста предыдущей реплики новые пакеты ждут в очереди.
+        // До 1,28 с при пакетах по 20 мс, не более 240 КиБ аудио.
+        let (tx, audio) = tokio::sync::mpsc::channel(64);
         let (ctl, interrupt) = tokio::sync::watch::channel(0);
         self.send(Cmd::LiveStart(word, tx, ctl));
         LiveInput { audio, interrupt }
@@ -98,10 +100,10 @@ impl ApiHandle {
         self.shared.mdns_txt.borrow().clone()
     }
 
-    /// Starts a pipeline run (VoiceAssistantRequest start=true) on the voice owner; an empty
-    /// phrase means started without a wake word. Follow-ups keep the initiating phrase. Returns the run id
-    /// (1, 2, …) that `VoiceStartFailed` and `VoiceAudioOverflow` carry when they happen
-    /// during this run.
+    /// Запускает pipeline (VoiceAssistantRequest start=true) у владельца голосовой сессии.
+    /// Пустая фраза означает запрос без wake word; фразу для продолжения выбирает контроллер.
+    /// Возвращает id run (1, 2, …), который передают `VoiceStartFailed` и `VoiceAudioOverflow`
+    /// при ошибке этого run.
     pub fn voice_request_start(&self, wake_word_phrase: impl Into<String>) -> u64 {
         self.request_start(wake_word_phrase.into(), None)
     }

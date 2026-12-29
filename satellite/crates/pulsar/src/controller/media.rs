@@ -38,7 +38,7 @@ impl Controller {
             master * if self.ducked { DUCK_GAIN } else { 1.0 }
         };
         if let Some(live) = &self.live {
-            live.gain(if self.st.muted { 0.0 } else { master });
+            live.gain(self.activation.live_gain(&self.st, master));
         }
         self.player.set_channel_gain(Channel::Music, music);
         self.player

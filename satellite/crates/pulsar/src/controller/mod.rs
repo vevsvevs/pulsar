@@ -217,7 +217,8 @@ pub struct Controller {
     error_shown: bool,
     wake_switch: logic::WakeSwitch,
     active_wake_word: String,
-    dialog_wake_phrase: String,
+    activation: voice::Activation,
+    active_second_wake_word: String,
     unlisted_wake_word: Option<WakeWordInfo>,
     // Wake arbitration: the window between our claim and the decision. Microphone audio and a
     // command word heard in it are held until the decision.
@@ -226,7 +227,7 @@ pub struct Controller {
     /// Our claim being decided; forgotten on cancel (a `Decided` already queued then still
     /// arrives and is ignored).
     arb_claim: Option<u64>,
-    arb_phrase: String,
+    arb_activation: voice::Activation,
     arb_level: f32,
     arb_audio: Vec<i16>,
     arb_command: String,
@@ -467,7 +468,6 @@ impl Controller {
         };
         let (api, api_rx) = pulsar_esphome::spawn(id.clone(), cfg, api_listener);
         let (player, player_rx) = pulsar_media::spawn(model);
-        player.set_assist_gain_db(st.assist_gain_db);
         let (arbiter, arbiter_rx) = arbiter::spawn(id.name.clone(), ports.arbiter);
 
         // Hardware first: UI feedback should work even if HA is not connected.
@@ -566,6 +566,7 @@ impl Controller {
         let initial_second_word = wake_model_id(mic.initial_second_model());
         mic.set_command_offset(st.command_start_offset_ms);
         mic.set_mic_gain(st.mic_gain_db);
+        mic.set_whisper_detection(st.whisper_gain_db != 0);
 
         let ss_cfg = SendspinConfig {
             name: id.friendly_name.clone(),
@@ -708,12 +709,13 @@ impl Controller {
             error_shown: false,
             wake_switch: logic::WakeSwitch::default(),
             active_wake_word: String::new(),
-            dialog_wake_phrase: String::new(),
+            activation: voice::Activation::default(),
+            active_second_wake_word: String::new(),
             unlisted_wake_word,
             arbitrating: false,
             arb_captures_voice: false,
             arb_claim: None,
-            arb_phrase: String::new(),
+            arb_activation: voice::Activation::default(),
             arb_level: -100.0,
             arb_audio: Vec::new(),
             arb_command: String::new(),
@@ -813,9 +815,12 @@ impl Controller {
                     info!("{}", messages::exit_signal(language(), libc::SIGINT));
                     break ExitReason::Signal;
                 }
-                ok = realtime::finished(&mut self.live) => {
+                end = realtime::finished(&mut self.live) => {
+                    if matches!(end, realtime::End::Timeout) {
+                        self.play_no_reply_cue();
+                    }
                     self.stop_realtime();
-                    if !ok && self.api.live_ready() {
+                    if matches!(end, realtime::End::Failed) && self.api.live_ready() {
                         self.show_ui(UiState::Error);
                         self.timers.set(Tk::UiAfterNotSubscribed, 1500);
                     }
@@ -978,11 +983,18 @@ impl Controller {
                 model,
                 phrase,
                 level_db,
+                whispered,
                 preroll,
                 ..
             } => {
                 // Для арбитража и выбора Assist нужен id сработавшей модели.
-                self.on_wake(&wake_model_id(&model), &phrase, level_db, preroll);
+                self.on_wake(
+                    &wake_model_id(&model),
+                    &phrase,
+                    level_db,
+                    whispered,
+                    preroll,
+                );
                 // After on_wake has switched streaming on where the wake word starts a request.
                 self.mic.wake_handled();
             }

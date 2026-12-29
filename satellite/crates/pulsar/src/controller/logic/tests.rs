@@ -351,6 +351,29 @@ fn command_gating() {
 }
 
 #[test]
+fn stop_cancels_the_dialog_even_after_wake_or_during_a_reply() {
+    use StopAction::{Announcement, Dialog, Music, Ring};
+    let cancel = Dialog { pause_music: false };
+    for phase in [Phase::Listening, Phase::Processing] {
+        let early = after_wake(phase, true, 2499, 0);
+        let late = after_wake(phase, true, 2500, 0);
+        assert_eq!(
+            stop_action(phase, early, false, false),
+            Dialog { pause_music: true }
+        );
+        assert_eq!(stop_action(phase, early, true, false), cancel);
+        assert_eq!(stop_action(phase, late, false, false), cancel);
+        assert_eq!(stop_action(phase, early, false, true), Ring);
+        assert_eq!(stop_action(phase, late, false, true), Ring);
+    }
+    assert_eq!(stop_action(Phase::Speaking, false, false, false), cancel);
+    assert_eq!(stop_action(Phase::Speaking, false, false, true), Ring);
+    assert_eq!(stop_action(Phase::Idle, false, true, false), Announcement);
+    assert_eq!(stop_action(Phase::Idle, false, false, false), Music);
+    assert_eq!(stop_action(Phase::Idle, false, false, true), Ring);
+}
+
+#[test]
 fn music_ownership() {
     use PlayState as P;
     let now = 10 * PAUSED_MUSIC_MS;
@@ -875,6 +898,39 @@ fn followup_needs_ha_request_success_and_nonzero_duration() {
 }
 
 #[test]
+fn followup_stops_after_wake_config_change_even_with_late_ha_events() {
+    let configured = ("alisa", "yandex");
+    for changed in [("yandex", "alisa"), ("alisa", ""), ("alisa", "yasmina")] {
+        let mut f = Followup::default();
+        f.on_wake_config(configured, changed);
+        f.on_event(VaEvent::RunStart, false);
+        f.on_event(VaEvent::IntentEnd, true);
+        assert!(!f.should_continue(true, 10, false));
+        f.on_wake_config(changed, configured);
+        assert!(!f.should_continue(true, 10, false));
+    }
+
+    let mut f = Followup::default();
+    f.on_event(VaEvent::IntentEnd, true);
+    f.on_wake_config(configured, configured);
+    assert!(f.should_continue(true, 10, false));
+    f.on_wake_config(configured, ("yandex", "alisa"));
+    assert!(!f.should_continue(true, 10, false));
+
+    // Новый явно начатый диалог уже использует новую конфигурацию.
+    f = Followup::default();
+    f.on_event(VaEvent::IntentEnd, true);
+    assert!(f.should_continue(true, 10, false));
+}
+
+#[test]
+fn followup_wake_phrase_only_needed_for_second_assist() {
+    assert_eq!(followup_wake_phrase("Алиса", false), "");
+    assert_eq!(followup_wake_phrase("Яндекс", true), "Яндекс");
+    assert_eq!(followup_wake_phrase("", false), "");
+}
+
+#[test]
 fn followup_error_after_true_cannot_reopen_after_successful_tts() {
     let mut f = Followup::default();
     f.on_event(VaEvent::IntentEnd, true);
@@ -936,6 +992,47 @@ fn followup_silence_skips_error_indication_only_before_speech() {
     assert!(!f.silent("stt-stream-failed"));
     f.on_event(VaEvent::SttVadStart, false);
     assert!(!f.silent("stt-no-text-recognized"));
+}
+
+#[test]
+fn no_reply_after_vad_timeout_unless_stt_or_intent_follows() {
+    use VaEvent::*;
+    let mut f = Followup::default();
+    run(&mut f, &[RunStart, SttStart, SttVadEnd, RunEnd]);
+    assert!(f.ended_without_text());
+    run(
+        &mut f,
+        &[RunStart, SttStart, SttVadStart, SttVadEnd, RunEnd],
+    );
+    assert!(!f.ended_without_text());
+    run(&mut f, &[RunStart, SttStart, SttVadEnd, SttEnd]);
+    f.record_transcript("включи свет");
+    f.on_event(RunEnd, false);
+    assert!(!f.ended_without_text());
+    run(&mut f, &[RunStart, SttStart, SttEnd]);
+    f.record_transcript("  ");
+    assert!(f.ended_without_text());
+    run(&mut f, &[IntentStart, IntentEnd, RunEnd]);
+    assert!(!f.ended_without_text());
+}
+
+#[test]
+fn watchdog_cue_does_not_repeat_an_error_or_answer_a_duplicate_wake() {
+    use VaEvent::*;
+    let mut f = Followup::default();
+    run(&mut f, &[RunStart, SttStart]);
+    assert!(f.want_timeout_cue());
+    run(&mut f, &[SttVadStart, SttVadEnd, IntentStart]);
+    assert!(f.want_timeout_cue());
+    for error in ["duplicate_wake_up_detected", "stt-stream-failed"] {
+        run(&mut f, &[RunStart, SttStart, SttVadEnd, Error]);
+        f.record_error(error);
+        assert!(!f.want_timeout_cue());
+        assert!(!f.ended_without_text());
+    }
+    run(&mut f, &[RunStart, SttStart, Error]);
+    f.record_error("stt-no-text-recognized");
+    assert!(f.want_timeout_cue());
 }
 
 #[test]

@@ -688,10 +688,44 @@ const LIVE_STOP: u32 = 60004;
 // ~1 s of microphone audio; Assist's larger queue is inappropriate for live speech.
 const LIVE_AUDIO_BACKLOG_LIMIT: usize = 32 * 1024;
 
+const LIVE_PACKET: usize = 3840; // 20 мс PCM 48 кГц, S16LE, стерео.
+
 struct LiveDown {
     audio: tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
     interrupt: tokio::sync::watch::Sender<u64>,
+    partial: Vec<u8>,
     input_closed: bool,
+}
+
+impl LiveDown {
+    // Пока доигрывает предыдущая реплика, запас очереди должен зависеть от длительности
+    // звука, даже если Companion делит его на очень короткие пакеты.
+    fn push(&mut self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            self.partial.clear();
+            self.interrupt
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            return true;
+        }
+        let epoch = *self.interrupt.borrow();
+        let send = |packet| self.audio.try_send((epoch, packet)).is_ok();
+        if matches!(data, [1] | [2]) {
+            self.input_closed = data == [2];
+            return (self.partial.is_empty() || send(std::mem::take(&mut self.partial)))
+                && send(data.to_vec());
+        }
+        if data.len() > LIVE_PACKET || !data.len().is_multiple_of(4) {
+            return false;
+        }
+        let n = data.len().min(LIVE_PACKET - self.partial.len());
+        self.partial.reserve_exact(LIVE_PACKET - self.partial.len());
+        self.partial.extend_from_slice(&data[..n]);
+        if self.partial.len() == LIVE_PACKET && !send(std::mem::take(&mut self.partial)) {
+            return false;
+        }
+        self.partial.extend_from_slice(&data[n..]);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -1761,6 +1795,7 @@ impl Server {
                     self.live.down = Some(LiveDown {
                         audio,
                         interrupt,
+                        partial: Vec::new(),
                         input_closed: false,
                     });
                     let mut w = self.live.header();
@@ -1847,7 +1882,7 @@ impl Server {
         }
     }
 
-    /// `phrase` empty: started without a wake word. Follow-ups keep the initiating phrase.
+    /// Пустая `phrase` означает запрос без wake word; выбор фразы за контроллером.
     fn voice_request_start(&mut self, run: u64, phrase: &str) {
         self.run = run;
         self.voice_stale = false;

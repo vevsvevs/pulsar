@@ -329,6 +329,33 @@ pub fn after_wake(phase: Phase, wake_dialog: bool, now: i64, listen_started_ms: 
         && now - listen_started_ms < COMMAND_AFTER_WAKE_MS
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopAction {
+    Ring,
+    Dialog { pause_music: bool },
+    Announcement,
+    Music,
+}
+
+/// Окно после wake word влияет на паузу музыки. Отмена самого диалога звучит и в этом окне.
+pub(super) fn stop_action(
+    phase: Phase,
+    after_wake: bool,
+    announcing: bool,
+    ringing: bool,
+) -> StopAction {
+    if ringing {
+        return StopAction::Ring;
+    }
+    match phase {
+        Phase::Idle if announcing => StopAction::Announcement,
+        Phase::Idle => StopAction::Music,
+        _ => StopAction::Dialog {
+            pause_music: after_wake && !announcing,
+        },
+    }
+}
+
 /// Первое слово расходует окно Bluetooth. Для слов Assist даже окно Bluetooth без Assist
 /// считается wake: иначе «Алиса, продолжи» могло бы стать отдельной локальной командой.
 pub(super) fn command_wake(
@@ -590,9 +617,11 @@ pub const FOLLOWUP_VAD_GRACE_MS: u64 = 1000;
 pub struct Followup {
     /// INTENT_END этого run попросил ещё реплику, ошибок в run не было.
     requested: bool,
+    /// Смена конфигурации может изменить маршрут следующей реплики в HA.
+    wake_config_changed: bool,
     /// В run была ошибка.
     failed: bool,
-    /// Последняя ошибка run — STT не вернул текст, даже если VAD обнаружил речь.
+    /// Распознавание закончилось без речи или текста. Результат STT уточняет решение VAD.
     no_text: bool,
     /// В этом run пришёл STT_VAD_START.
     vad_seen: bool,
@@ -624,13 +653,23 @@ impl Followup {
                 self.vad_seen = true;
                 self.awaiting_speech = false;
             }
+            // При таймауте HA может прислать STT_VAD_END без начала речи. У распознавателя
+            // со своим VAD так выглядит и обычная реплика до получения текста.
+            // см. docs/voice.md, «Голосовой ассистент HA (ESPHome)»
+            VaEvent::SttVadEnd if !self.failed => self.no_text = !self.vad_seen,
+            VaEvent::IntentStart if !self.failed => self.no_text = false,
             _ => {}
         }
     }
 
+    /// Текущий ответ сохраняет свой маршрут и усиление, но новую реплику после смены фраз не открываем.
+    pub fn on_wake_config(&mut self, current: (&str, &str), new: (&str, &str)) {
+        self.wake_config_changed |= current != new;
+    }
+
     /// Слушать ли следующую реплику после ответа.
     pub fn should_continue(&self, ok: bool, seconds: u32, blocked: bool) -> bool {
-        ok && self.requested && !blocked && seconds > 0
+        ok && self.requested && !self.wake_config_changed && !blocked && seconds > 0
     }
 
     /// Состояние для follow-up-реплики, начатой после этого run.
@@ -655,6 +694,17 @@ impl Followup {
 
     pub fn record_error(&mut self, code: &str) {
         self.no_text = code == "stt-no-text-recognized";
+    }
+
+    pub fn record_transcript(&mut self, text: &str) {
+        if !self.failed {
+            self.no_text = text.trim().is_empty();
+        }
+    }
+
+    /// После ошибки или дублирующей активации не добавляем второй сигнал по таймауту.
+    pub fn want_timeout_cue(&self) -> bool {
+        !self.failed || self.no_text
     }
 
     pub fn ended_without_text(&self) -> bool {
@@ -843,6 +893,12 @@ pub fn initial_wake_words<'a>(
         None => (None, available),
     };
     only.into_iter().chain(rest.iter().map(String::as_str))
+}
+
+/// Без фразы HA выбирает первый Assist. Для второго она нужна даже при follow-up, хотя HA
+/// применяет к ней дедупликацию; см. docs/voice.md, «Голосовой ассистент HA (ESPHome)».
+pub fn followup_wake_phrase(phrase: &str, second: bool) -> &str {
+    if second { phrase } else { "" }
 }
 
 /// См. docs/voice.md, «Голосовой ассистент HA (ESPHome)».

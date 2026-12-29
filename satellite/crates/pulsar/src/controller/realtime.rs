@@ -13,10 +13,17 @@ use tokio::time::timeout;
 use super::{Controller, Phase, Tk};
 
 const LIMIT: Duration = Duration::from_secs(300);
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+pub(super) enum End {
+    Completed,
+    Timeout,
+    Failed,
+}
 
 pub(super) struct Session {
     gain: watch::Sender<f32>,
-    task: tokio::sync::oneshot::Receiver<bool>,
+    task: tokio::sync::oneshot::Receiver<End>,
 }
 
 impl Session {
@@ -25,9 +32,9 @@ impl Session {
     }
 }
 
-pub(super) async fn finished(session: &mut Option<Session>) -> bool {
+pub(super) async fn finished(session: &mut Option<Session>) -> End {
     match session {
-        Some(s) => (&mut s.task).await.unwrap_or(false),
+        Some(s) => (&mut s.task).await.unwrap_or(End::Failed),
         None => std::future::pending().await,
     }
 }
@@ -62,7 +69,11 @@ impl Controller {
             tokio::select! {
                 _ = done.closed() => {}
                 result = timeout(LIMIT, run(model, rx, level)) => {
-                    let _ = done.send(matches!(result, Ok(Ok(()))));
+                    let _ = done.send(match result {
+                        Ok(Ok(())) => End::Completed,
+                        Ok(Err(_)) => End::Failed,
+                        Err(_) => End::Timeout,
+                    });
                 }
             }
         });
@@ -71,6 +82,38 @@ impl Controller {
         self.update_duck();
         self.apply_gains();
         self.update_ui();
+    }
+}
+
+/// Новый поток сбрасывает предыдущий, поэтому после 01 оставляем следующие данные в очереди
+/// до подтверждения вывода. Перебивание обходит эту очередь и возвращает новое поколение.
+async fn drain(
+    item: u64,
+    events: &mut mpsc::Receiver<(u64, bool)>,
+    interrupt: &mut watch::Receiver<u64>,
+    gain: &mut watch::Receiver<f32>,
+    set_gain: impl Fn(f32),
+) -> io::Result<Option<u64>> {
+    let deadline = tokio::time::sleep(DRAIN_LIMIT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            biased;
+            changed = interrupt.changed() => {
+                changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                return Ok(Some(*interrupt.borrow_and_update()));
+            }
+            _ = &mut deadline => return Err(io::ErrorKind::TimedOut.into()),
+            event = events.recv() => match event {
+                Some((id, _)) if id != item => {}
+                Some((_, true)) => return Ok(None),
+                _ => return Err(io::ErrorKind::BrokenPipe.into()),
+            },
+            changed = gain.changed() => {
+                changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                set_gain(*gain.borrow_and_update());
+            }
+        }
     }
 }
 
@@ -87,7 +130,6 @@ async fn run(
     speaker.gain(*gain.borrow_and_update());
     let mut sink: Option<UnixStream> = None;
     let mut item = 0;
-    let mut pending = false;
     let mut generation = 0;
     loop {
         tokio::select! {
@@ -96,12 +138,10 @@ async fn run(
                 changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
                 generation = *rx.interrupt.borrow_and_update();
                 sink = None;
-                pending = false;
                 speaker.interrupt();
             }
             event = events.recv() => match event {
-                Some((id, _)) if id != item || !pending => {}
-                Some((_, true)) => pending = false,
+                Some((id, _)) if id != item || sink.is_none() => {}
                 _ => return Err(io::ErrorKind::BrokenPipe.into()),
             },
             changed = gain.changed() => {
@@ -116,40 +156,29 @@ async fn run(
                     continue;
                 }
                 match packet.as_slice() {
-                    [1] => {
-                        sink = None;
-                        speaker.end();
-                    }
-                    [2] => {
-                        if pending {
-                            drop(sink.take());
+                    [1] | [2] => {
+                        if sink.is_some() {
+                            sink = None;
                             speaker.end();
-                            return timeout(Duration::from_secs(5), async {
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        _ = rx.interrupt.changed() => {
-                                            return Err(io::ErrorKind::BrokenPipe.into());
-                                        }
-                                        changed = gain.changed() => {
-                                            changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
-                                            speaker.gain(*gain.borrow_and_update());
-                                        }
-                                        event = events.recv() => match event {
-                                            Some((id, _)) if id != item => {}
-                                            Some((_, true)) => return Ok(()),
-                                            _ => return Err(io::ErrorKind::BrokenPipe.into()),
-                                        }
-                                    }
-                                }
-                            }).await?;
+                            if let Some(next) = drain(
+                                item,
+                                &mut events,
+                                &mut rx.interrupt,
+                                &mut gain,
+                                |value| speaker.gain(value),
+                            ).await? {
+                                generation = next;
+                                speaker.interrupt();
+                                continue;
+                            }
                         }
-                        return Ok(());
+                        if packet[0] == 2 {
+                            return Ok(());
+                        }
                     }
                     audio if audio.len().is_multiple_of(4) => {
                         if sink.is_none() {
                             item += 1;
-                            pending = true;
                             let fd = speaker.start(item).ok_or(io::ErrorKind::BrokenPipe)?;
                             sink = Some(UnixStream::from_std(fd)?);
                         }
@@ -160,7 +189,6 @@ async fn run(
                                     changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
                                     generation = *rx.interrupt.borrow_and_update();
                                     sink = None;
-                                    pending = false;
                                     speaker.interrupt();
                                 }
                                 result = timeout(Duration::from_secs(1), stream.write_all(audio)) => {
@@ -173,5 +201,61 @@ async fn run(
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn next_turn_waits_for_current_output() {
+        let (out, mut events) = mpsc::channel(2);
+        let (_ctl, mut interrupt) = watch::channel(0);
+        let (level, mut gain) = watch::channel(1.0);
+        let applied = Cell::new(1.0);
+        let apply = |v| applied.set(v);
+        out.try_send((1, true)).unwrap();
+        level.send_replace(0.25);
+        let (result, ()) = tokio::join!(
+            drain(2, &mut events, &mut interrupt, &mut gain, apply),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(applied.get(), 0.25);
+                out.try_send((2, true)).unwrap();
+            }
+        );
+        assert_eq!(result.unwrap(), None);
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupt_takes_priority_over_played_out() {
+        let (out, mut events) = mpsc::channel(1);
+        let (ctl, mut interrupt) = watch::channel(0);
+        let (_level, mut gain) = watch::channel(1.0);
+        out.try_send((1, true)).unwrap();
+        ctl.send_replace(3);
+        let result = drain(1, &mut events, &mut interrupt, &mut gain, |_| {}).await;
+        assert_eq!(result.unwrap(), Some(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gain_changes_do_not_extend_drain_timeout() {
+        let (_out, mut events) = mpsc::channel(1);
+        let (_ctl, mut interrupt) = watch::channel(0);
+        let (level, mut gain) = watch::channel(1.0);
+        let start = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(
+            drain(1, &mut events, &mut interrupt, &mut gain, |_| {}),
+            async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                level.send_replace(0.5);
+            }
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(6));
     }
 }

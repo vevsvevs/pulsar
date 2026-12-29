@@ -35,6 +35,7 @@ const LEVEL_CHUNKS: usize = 47;
 const LEVEL_TOP: usize = 8;
 /// Samples of one level window block: 32 ms at 16 kHz.
 const LEVEL_SAMPLES: usize = 512;
+mod whisper;
 /// Pre-roll ring: 1.024 s at 16 kHz (32 chunks of 32 ms, 64 of 16 ms on the Mini 3 and Mini),
 /// more than any wake word's confirmation delay.
 const PREROLL_SAMPLES: usize = 16384;
@@ -62,6 +63,7 @@ pub enum FrontendEvent {
         model: PathBuf,
         phrase: String,
         level_db: f32,
+        whispered: bool,
         /// 16 кГц моно от точки хита спотера (`spotter_get_unhandled_nbytes`, сдвиг
         /// [`FrontendHandle::set_command_offset`]) до конца подтверждающего чанка, старые первыми;
         /// пусто без якоря или при сдвиге дальше подтверждения. События `Audio` после него
@@ -250,6 +252,10 @@ impl FrontendHandle {
         self.inner.shared.mic_gain_db.store(db, Relaxed);
     }
 
+    pub fn set_whisper_detection(&self, on: bool) {
+        self.inner.shared.whisper_detection.store(on, Relaxed);
+    }
+
     /// While on, music features of the speaker reference come as [`FrontendEvent::Music`].
     pub fn set_music_analysis(&self, on: bool) {
         self.inner.shared.music.store(on, Relaxed);
@@ -311,6 +317,7 @@ struct Shared {
     wake_pending: AtomicU32,
     command_offset_ms: AtomicI32,
     mic_gain_db: AtomicU32,
+    whisper_detection: AtomicBool,
     music: AtomicBool,
     pending_model: Mutex<Option<ModelRequest>>,
     next_model: AtomicU64,
@@ -334,6 +341,7 @@ impl Shared {
             wake_pending: AtomicU32::new(0),
             command_offset_ms: AtomicI32::new(0),
             mic_gain_db: AtomicU32::new(0),
+            whisper_detection: AtomicBool::new(false),
             music: AtomicBool::new(false),
             pending_model: Mutex::new(None),
             next_model: AtomicU64::new(1),
@@ -996,6 +1004,7 @@ fn processing(
     let mut music_was_on = false;
     let frame = eng.frame();
     let mut ring = PrerollRing::new(PREROLL_SAMPLES / frame.max(1), frame);
+    let mut whisper_ring = None;
     let mut spotter_epoch = None;
     let mut gain_db = shared.mic_gain_db.load(Relaxed);
     let mut gain = db_to_gain(gain_db);
@@ -1046,6 +1055,7 @@ fn processing(
             let _ = tx.send(FrontendEvent::Music(mf));
         }
         if ring.start_epoch(epoch) {
+            whisper_ring = None;
             level_hist.values.fill(0.0);
             level_hist.pos = 0;
             level_hist.used = 0;
@@ -1058,6 +1068,7 @@ fn processing(
         }
         if !eng.process(&mics, &spk) {
             ring.clear();
+            whisper_ring = None;
             continue;
         }
         if !voice_on {
@@ -1081,6 +1092,20 @@ fn processing(
             gain_db = db;
             gain = db_to_gain(db);
             ring.clear();
+        }
+
+        // При усилении микрофона пре-ролл HA может насыщаться. Только в этом случае
+        // для шёпота нужна отдельная копия исходного сигнала.
+        let detect_whisper = shared.whisper_detection.load(Relaxed);
+        if detect_whisper
+            && gain_db != 0
+            && let Some(d) = omni
+        {
+            whisper_ring
+                .get_or_insert_with(|| PrerollRing::new(ring.chunks(), frame))
+                .push(d, 1.0);
+        } else {
+            whisper_ring = None;
         }
 
         // Every chunk goes into the ring, so a pre-roll never spans a gap. A `Wake` not yet
@@ -1131,6 +1156,8 @@ fn processing(
                 let _ = tx.send(FrontendEvent::Wake {
                     epoch,
                     model: model.to_path_buf(),
+                    whispered: detect_whisper
+                        && whisper::detect(whisper_ring.as_ref().unwrap_or(&ring), hit.after),
                     phrase: hit.phrase,
                     level_db,
                     preroll,
@@ -1216,6 +1243,7 @@ mod tests {
         let wake = FrontendEvent::Wake {
             epoch: before_mute,
             model: "alisa".into(),
+            whispered: false,
             phrase: "Алиса".to_owned(),
             level_db: -20.0,
             preroll: ring.tail(2),
@@ -1262,6 +1290,7 @@ mod tests {
         shared.wake_pending.fetch_add(1, Relaxed);
         let wake = FrontendEvent::Wake {
             epoch: sample,
+            whispered: false,
             phrase: "Алиса".to_owned(),
             model: "alisa".into(),
             level_db: -20.0,

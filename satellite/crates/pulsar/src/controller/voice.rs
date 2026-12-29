@@ -20,6 +20,7 @@ use super::{
 };
 
 use crate::messages;
+use crate::settings::Settings;
 
 pub(super) enum DialogFailure {
     NoProgress,
@@ -33,9 +34,52 @@ enum PipelineStart {
         route: AnnounceRoute,
         question: Option<Question>,
     },
-    WakeWord(String),
+    WakeWord(Activation),
     Followup,
-    Arbitrated(String),
+}
+
+/// Фразу, слот и приглушение фиксируем вместе до арбитража. При переходе
+/// в живой диалог и при уточнении повторного распознавания шёпота нет.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Activation {
+    phrase: String,
+    pub(super) second: bool,
+    pub(super) whisper_db: i32,
+}
+
+impl Activation {
+    fn from_wake(model: &str, second_model: &str, whispered: bool, st: &Settings) -> Self {
+        Self {
+            phrase: logic::wake_word_phrase(model).to_owned(),
+            second: !second_model.is_empty() && model == second_model,
+            whisper_db: if whispered { st.whisper_gain_db } else { 0 },
+        }
+    }
+
+    fn response_db(&self, st: &Settings) -> i32 {
+        if self.second {
+            st.assist_gain_2_db
+        } else {
+            st.assist_gain_db
+        }
+    }
+
+    pub(super) fn live_gain(&self, st: &Settings, master: f32) -> f32 {
+        if st.muted {
+            return 0.0;
+        }
+        master * pulsar_media::assist_gain(self.response_db(st), self.whisper_db)
+    }
+}
+
+impl PipelineStart {
+    fn activation(&self, current: &Activation) -> Activation {
+        match self {
+            Self::Followup => current.clone(),
+            Self::WakeWord(activation) => activation.clone(),
+            Self::Button | Self::Announcement { .. } => Activation::default(),
+        }
+    }
 }
 
 const QUESTION_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -68,6 +112,11 @@ pub(super) struct Question {
 }
 
 impl Question {
+    fn is_plain_dialog(&self, dialog: u64) -> bool {
+        self.kind == QuestionKind::Plain
+            && matches!(self.phase, QuestionPhase::Listening(id) if id == dialog)
+    }
+
     fn valid_token(token: &str) -> bool {
         token.len() == 32
             && token
@@ -269,6 +318,18 @@ impl Controller {
         }
     }
 
+    fn cancel_question_by_user(&mut self) {
+        if self
+            .question
+            .as_ref()
+            .is_some_and(|q| q.is_plain_dialog(self.dialog))
+        {
+            self.cancel_dialog();
+        } else {
+            self.discard_question();
+        }
+    }
+
     pub(super) fn discard_question(&mut self) {
         self.drop_verification();
         let Some(q) = self.question.take() else {
@@ -432,7 +493,14 @@ impl Controller {
 
     // ---------------- wake word ----------------
 
-    pub(super) fn on_wake(&mut self, model: &str, phrase: &str, level_db: f32, preroll: Vec<i16>) {
+    pub(super) fn on_wake(
+        &mut self,
+        model: &str,
+        phrase: &str,
+        level_db: f32,
+        whispered: bool,
+        preroll: Vec<i16>,
+    ) {
         if self.mic_muted() || model.is_empty() {
             return;
         }
@@ -462,16 +530,13 @@ impl Controller {
         self.bt_voice_until_ms = 0;
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
         self.commands_blocked_until_ms = 0;
+        let activation =
+            Activation::from_wake(model, &self.active_second_wake_word, whispered, &self.st);
         if !self.arbitration_on() || (!voice && self.bt.is_none()) {
-            return self.answer_wake(
-                PipelineStart::WakeWord(logic::wake_word_phrase(model).to_owned()),
-                preroll,
-                voice,
-            );
+            return self.answer_wake(activation, preroll, voice);
         }
         self.arbitrating = true;
-        self.arb_phrase.clear();
-        self.arb_phrase.push_str(logic::wake_word_phrase(model));
+        self.arb_activation = activation;
         self.arb_captures_voice = voice;
         self.arb_audio = if voice { preroll } else { Vec::new() };
         self.arb_command.clear();
@@ -488,7 +553,7 @@ impl Controller {
         });
     }
 
-    fn answer_wake(&mut self, start: PipelineStart, preroll: Vec<i16>, voice: bool) {
+    fn answer_wake(&mut self, activation: Activation, preroll: Vec<i16>, voice: bool) {
         if self.mic_muted() {
             return;
         }
@@ -502,7 +567,7 @@ impl Controller {
             if self.phase == Phase::Speaking || self.announcing {
                 self.interrupt_speech(); // barge-in: cut the answer short
             }
-            self.start_pipeline(start, preroll);
+            self.start_pipeline(PipelineStart::WakeWord(activation), preroll);
         }
         self.open_bluetooth_voice_window();
     }
@@ -558,8 +623,8 @@ impl Controller {
         }
         // Capture keeps streaming into the new dialog: switching it off here could drop the
         // chunk between the preroll and live audio.
-        let phrase = std::mem::take(&mut self.arb_phrase);
-        self.answer_wake(PipelineStart::Arbitrated(phrase), audio, voice);
+        let activation = std::mem::take(&mut self.arb_activation);
+        self.answer_wake(activation, audio, voice);
         if !command.is_empty() {
             // Другая фраза уже заняла окно, но осталась запросом к HA.
             self.bt_voice_until_ms = 0;
@@ -592,14 +657,18 @@ impl Controller {
 
     /// Штатный Assist ограничен watchdog, у Realtime свой тайм-аут.
     fn start_pipeline(&mut self, start: PipelineStart, preroll: Vec<i16>) {
+        let activation = start.activation(&self.activation);
         let (announce, question, explicit, phrase) = match start {
             PipelineStart::Announcement { route, question } => {
                 (Some(route), question, false, String::new())
             }
-            PipelineStart::WakeWord(phrase) | PipelineStart::Arbitrated(phrase) => {
-                (None, None, true, phrase)
-            }
-            PipelineStart::Followup => (None, None, false, self.dialog_wake_phrase.clone()),
+            PipelineStart::WakeWord(wake) => (None, None, true, wake.phrase),
+            PipelineStart::Followup => (
+                None,
+                None,
+                false,
+                logic::followup_wake_phrase(&activation.phrase, activation.second).to_owned(),
+            ),
             PipelineStart::Button => (None, None, true, String::new()),
         };
         let kind = question.as_ref().map_or(QuestionKind::Plain, |q| q.kind);
@@ -654,6 +723,7 @@ impl Controller {
         if kind == QuestionKind::Plain {
             self.thinking.begin_request(self.st.thinking_sound);
         }
+        self.activation = activation;
         info!("{}", messages::voice_start(language(), &phrase));
         self.commands_blocked_until_ms = 0;
         self.phase = Phase::Listening;
@@ -662,7 +732,6 @@ impl Controller {
         self.stop_sent = false;
         self.listen_started_ms = now_ms();
         self.wake_dialog = explicit && !phrase.is_empty();
-        self.dialog_wake_phrase.clone_from(&phrase);
         self.tts_url.clear();
         self.tts_played = false;
         self.clear_speech_display();
@@ -680,7 +749,10 @@ impl Controller {
             logic::WakeCue::Keep => {}
             logic::WakeCue::Sound => {
                 let sound = format!("{SOUNDS}{}", self.model.wake_sound);
-                self.speaker_hold = Some(self.player.play(Channel::Announce, vec![sound]));
+                self.speaker_hold = Some(
+                    self.player
+                        .play_assist_cue(sound, self.activation.whisper_db),
+                );
             }
             logic::WakeCue::Cut => self.player.stop(Channel::Announce),
         }
@@ -705,7 +777,7 @@ impl Controller {
     }
 
     fn handoff_realtime(&mut self) {
-        let phrase = self.dialog_wake_phrase.clone();
+        let phrase = self.activation.phrase.clone();
         self.interrupt_speech();
         self.stop_thinking_sound();
         // Запрос остановки обычного Assist ставится в очередь раньше LiveStart.
@@ -728,6 +800,8 @@ impl Controller {
         self.mic.set_streaming(self.arbitrating);
         if self.phase == Phase::Listening {
             self.phase = Phase::Processing;
+            // Индикатор ожидания уже включается, а до IntentStart распознавание может занять секунды.
+            self.start_thinking_sound();
         }
     }
 
@@ -795,6 +869,9 @@ impl Controller {
                 self.timers.cancel(Tk::FollowupWait);
             }
             VaEvent::SttVadEnd | VaEvent::SttEnd => {
+                if ev == VaEvent::SttEnd {
+                    self.followup.record_transcript(get("text"));
+                }
                 if ev == VaEvent::SttEnd
                     && self.run.run_active
                     && matches!(self.phase, Phase::Listening | Phase::Processing)
@@ -803,7 +880,7 @@ impl Controller {
                     && logic::realtime_requested(
                         self.api.live_ready(),
                         self.wake_dialog,
-                        &self.dialog_wake_phrase,
+                        &self.activation.phrase,
                         get("text"),
                     )
                 {
@@ -831,7 +908,6 @@ impl Controller {
                 if self.phase == Phase::Listening {
                     self.stop_streaming();
                 }
-                self.start_thinking_sound();
                 self.update_ui();
             }
             VaEvent::IntentProgress => {
@@ -979,6 +1055,17 @@ impl Controller {
         self.arm_watchdog();
     }
 
+    pub(super) fn update_assist_gain(&self) {
+        if self.live.is_some() {
+            self.apply_gains();
+        } else {
+            self.player.set_assist_gain_db(
+                self.activation.response_db(&self.st),
+                self.activation.whisper_db,
+            );
+        }
+    }
+
     fn play_tts(&mut self) {
         if self.tts_played || self.tts_url.is_empty() {
             return;
@@ -991,6 +1078,7 @@ impl Controller {
         self.update_ui();
         let url = self.tts_url.clone();
         let dialog = self.dialog;
+        self.update_assist_gain();
         let id = self.player.play_speech(url);
         self.pending.insert(id, Pending::Tts { dialog });
     }
@@ -1074,6 +1162,7 @@ impl Controller {
     }
 
     fn end_interaction(&mut self, keep_numbers: bool) {
+        self.activation = Activation::default();
         if self.listening_question() {
             self.question = None;
         }
@@ -1127,6 +1216,9 @@ impl Controller {
         }
         if self.verification_question() {
             return self.cancel_verification();
+        }
+        if matches!(failure, DialogFailure::NoProgress) && self.followup.want_timeout_cue() {
+            self.play_no_reply_cue();
         }
         self.error_shown = true;
         self.show_ui(UiState::Error);
@@ -1187,7 +1279,10 @@ impl Controller {
         self.closing_earcon = true;
         self.earcon_seq += 1;
         let seq = self.earcon_seq;
-        self.play_announce(vec![path], Pending::Earcon { seq });
+        let id = self
+            .player
+            .play_assist_cue(path, self.activation.whisper_db);
+        self.pending.insert(id, Pending::Earcon { seq });
     }
 
     pub(super) fn play_no_reply_cue(&mut self) {
@@ -1202,9 +1297,8 @@ impl Controller {
         }
     }
 
-    /// Отменяет диалог LISTENING / PROCESSING: короткое нажатие кнопки действия, «стоп» спотера
-    /// вне окна wake word и стоп-слова из текста STT. Объявление, играющее поверх диалога,
-    /// обрывается вместе с ним.
+    /// Явная отмена активного диалога, в том числе во время ответа. Сигнал ставим
+    /// до сброса настроек диалога, пока музыка ещё приглушена.
     fn cancel_dialog(&mut self) {
         self.interrupt_speech();
         self.play_closing_earcon(format!("{SOUNDS}{}", self.model.cancel_sound));
@@ -1222,17 +1316,17 @@ impl Controller {
             return;
         }
         if self.question_busy() || self.verification.is_some() {
-            return self.discard_question();
+            return self.cancel_question_by_user();
         }
         if self.sendspin_pairing_prompt
             && let Some(ss) = &self.sendspin
         {
             return ss.confirm_pairing_window();
         }
-        if matches!(self.phase, Phase::Listening | Phase::Processing) {
+        if self.phase != Phase::Idle {
             return self.cancel_dialog();
         }
-        if self.phase == Phase::Speaking || self.announcing {
+        if self.announcing {
             self.interrupt_speech();
             return self.finish_interaction();
         }
@@ -1509,7 +1603,7 @@ impl Controller {
         if matches!(command, Some(VoiceCommand::Stop))
             && (self.question_busy() || self.verification.is_some())
         {
-            return self.discard_question();
+            return self.cancel_question_by_user();
         }
         let now = now_ms();
         if command.is_none() && self.bt.is_none() {
@@ -1529,7 +1623,7 @@ impl Controller {
         }
         if self.live.is_some() {
             if matches!(command, Some(VoiceCommand::Stop)) {
-                self.finish_interaction();
+                self.cancel_dialog();
             }
             return;
         }
@@ -1585,10 +1679,9 @@ impl Controller {
         } else {
             info!("{}", messages::command(language(), word));
         }
-        // Слово в окне самого диалога сначала завершает диалог; удержанное через арбитраж в
-        // SPEAKING / IDLE оставляет ответ играть. Слово, распознанное уже после barge-in, отменяет
-        // новый диалог; см. docs/voice.md, «Командный спотер».
-        if after_wake {
+        // Для «стоп» сохраняем фазу до выбора между отменой диалога и паузой музыки.
+        // см. docs/voice.md, «Командный спотер».
+        if after_wake && c != VoiceCommand::Stop {
             self.finish_interaction();
         }
         if let Some(action) = bluetooth_action
@@ -1599,7 +1692,7 @@ impl Controller {
         }
         match c {
             VoiceCommand::Bluetooth(on) => self.set_bluetooth(on),
-            VoiceCommand::Stop => self.stop_word(in_dialog),
+            VoiceCommand::Stop => self.stop_word(after_wake),
             VoiceCommand::Pause => {
                 if self.music_pause() {
                     self.clock.play(ClockShot::Pause);
@@ -1628,20 +1721,29 @@ impl Controller {
     }
 
     /// «стоп» / «хватит» от спотера.
-    fn stop_word(&mut self, in_dialog: bool) {
-        if self.timer_ringing {
-            self.stop_timer_ring();
-        } else if in_dialog {
-            self.cancel_dialog();
-        } else if self.phase == Phase::Speaking {
-            self.interrupt_speech();
-            self.finish_interaction();
-        } else if self.announcing {
-            // A dialog listening meanwhile goes on.
-            self.interrupt_speech();
-            self.update_duck();
-            self.update_ui();
-        } else if self.music_pause() {
+    fn stop_word(&mut self, after_wake: bool) {
+        use logic::StopAction;
+        let stop = logic::stop_action(self.phase, after_wake, self.announcing, self.timer_ringing);
+        let pause = match stop {
+            StopAction::Ring => {
+                if after_wake {
+                    self.finish_interaction();
+                }
+                return self.stop_timer_ring();
+            }
+            StopAction::Dialog { pause_music } => {
+                self.cancel_dialog();
+                pause_music
+            }
+            StopAction::Announcement => {
+                self.interrupt_speech();
+                self.update_duck();
+                self.update_ui();
+                false
+            }
+            StopAction::Music => true,
+        };
+        if pause && self.music_pause() {
             // «стоп» = пауза, как в стоке; см. docs/voice.md, «Командный спотер».
             self.clock.play(ClockShot::Pause);
         }
@@ -1651,6 +1753,80 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_preserves_route_and_whisper_until_a_new_dialog() {
+        let mut st = Settings {
+            assist_gain_db: -6,
+            assist_gain_2_db: 6,
+            whisper_gain_db: -18,
+            ..Settings::default()
+        };
+        let mut held = Activation::from_wake("yandex", "yandex", true, &st);
+        let wake = PipelineStart::WakeWord(std::mem::take(&mut held));
+        let current = wake.activation(&Activation::default());
+        assert_eq!(current.phrase, "Яндекс");
+        assert!(current.second);
+        assert_eq!(current.whisper_db, -18);
+        assert_eq!(current.response_db(&st), 6);
+        st.whisper_gain_db = 0;
+        let next = PipelineStart::Followup.activation(&current);
+        assert_eq!(next, current);
+        assert!((next.live_gain(&st, 0.5) - 0.1255943).abs() < 0.00001);
+        st.assist_gain_db = 12;
+        assert_eq!(next.response_db(&st), 6);
+        st.assist_gain_2_db = -2;
+        assert!((next.live_gain(&st, 0.5) - 0.05).abs() < 0.00001);
+        st.muted = true;
+        assert_eq!(next.live_gain(&st, 0.5), 0.0);
+        for start in [
+            PipelineStart::Button,
+            PipelineStart::Announcement {
+                route: AnnounceRoute::default(),
+                question: None,
+            },
+        ] {
+            assert_eq!(start.activation(&current), Activation::default());
+        }
+    }
+
+    #[test]
+    fn assistant_choice_and_whisper_are_independent() {
+        let st = Settings {
+            whisper_gain_db: -12,
+            ..Settings::default()
+        };
+        for (model, second) in [("alisa", false), ("yandex", true)] {
+            for whispered in [false, true] {
+                let active = Activation::from_wake(model, "yandex", whispered, &st);
+                assert_eq!(active.second, second);
+                assert_eq!(active.whisper_db, if whispered { -12 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_current_plain_question_uses_dialog_cancellation() {
+        let mut q = Question {
+            client: 42,
+            token: String::new(),
+            phase: QuestionPhase::Armed(Instant::now()),
+            kind: QuestionKind::Plain,
+        };
+        assert!(!q.is_plain_dialog(7));
+        q.phase = QuestionPhase::Playing {
+            seq: 1,
+            route: AnnounceRoute::default(),
+        };
+        assert!(!q.is_plain_dialog(7));
+        q.phase = QuestionPhase::Listening(7);
+        assert!(q.is_plain_dialog(7));
+        assert!(!q.is_plain_dialog(8));
+        for kind in [QuestionKind::Sample(11, 1), QuestionKind::Verification] {
+            q.kind = kind;
+            assert!(!q.is_plain_dialog(7));
+        }
+    }
 
     #[test]
     fn question_playback_consumes_only_its_own_token_and_completion() {

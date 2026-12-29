@@ -195,21 +195,9 @@ impl Server {
                     && let Some(down) = &mut self.live.down
                     && !down.input_closed
                     && let Some(data) = audio
+                    && !down.push(data)
                 {
-                    if data.is_empty() {
-                        down.interrupt
-                            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-                    } else {
-                        let epoch = *down.interrupt.borrow();
-                        if data.len() > 3840
-                            || !(matches!(data, [1] | [2]) || data.len().is_multiple_of(4))
-                            || down.audio.try_send((epoch, data.to_vec())).is_err()
-                        {
-                            self.live_stop();
-                        } else if data == [2] {
-                            down.input_closed = true;
-                        }
-                    }
+                    self.live_stop();
                 }
             }
             msg::VA_CONFIG_REQ => self.on_va_config(id),
@@ -359,11 +347,24 @@ impl Server {
                 };
                 (NumberId::MicGain, db as f32)
             }
-            key::NUMBER_ASSIST_GAIN => {
+            key::NUMBER_ASSIST_GAIN | key::NUMBER_ASSIST_GAIN_2 => {
                 let Some(db) = crate::assist_gain_db(v) else {
                     return;
                 };
-                (NumberId::AssistGain, db as f32)
+                (
+                    if k == key::NUMBER_ASSIST_GAIN_2 {
+                        NumberId::AssistGain2
+                    } else {
+                        NumberId::AssistGain
+                    },
+                    db as f32,
+                )
+            }
+            key::NUMBER_WHISPER_GAIN => {
+                let Some(db) = crate::whisper_gain_db(v) else {
+                    return;
+                };
+                (NumberId::WhisperGain, db as f32)
             }
             _ => return,
         };
